@@ -90,3 +90,22 @@ requests through the local gateway to WestlakeHPC. Run it with
 exercise a dated initialize handshake. Add `--rewrite` to compare with a
 second model turn after lookup. Inspect the CSV even if the command exits
 with an error because a model added prose to an exact numeric answer.
+
+## Check outputs before handoff
+
+Use `create_step(..., validate = function(text) ...)` when a worker must
+satisfy an independent check. Compare the result with trusted inputs and
+read the actual deliverable. Keep the function read-only and return a single
+logical TRUE to accept. A failed check blocks downstream work, even with
+a skip policy. Validators run in the mission process after workers return.
+Keep generated code in an isolated environment.
+
+Reattach validators by step ID before calling `resume()`. Checkpoints store
+the requirement without the function. If the evidence has changed and a
+check now fails, the mission clears that output and dependent results from
+session memory. Review side effects before rerunning any work.
+
+The [Westlake MCP example](inst/examples/westlake-team.R) accepts one JSON
+array of numbers for its summary worker. It compares the echoed inputs
+with the task and recomputes every statistic before releasing the text.
+The planning and review workers provide unchecked advice.

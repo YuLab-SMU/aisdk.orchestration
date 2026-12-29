@@ -206,3 +206,86 @@ test_that("a pending mission cannot also start in another slot", {
   orch$run_all()
   expect_length(orch$completed, 1L)
 })
+
+test_that("only accepted outputs reach downstream steps, even with a skip policy", {
+  expect_error(create_step("bad", "invalid", validate = "yes"), "function")
+  for (check in list(function(x) stop("private evidence"), function(x) FALSE,
+                     function(x) 1, function(x) NA, function(x) c(TRUE, FALSE))) {
+    state <- new.env()
+    state$n <- 0L
+    m <- create_mission("validate", steps = list(
+      create_step("read", "read", function(...) {
+        state$n <- state$n + 1L
+        "partial output"
+      }, validate = check),
+      create_step("write", "write", function(...) "written", depends_on = "read")
+    ), stall_policy = list(on_max_retries = "skip"))
+    m$run()
+    expect_identical(state$n, 1L)
+    expect_identical(m$step_summary(), c(read = "failed", write = "blocked"))
+    expect_identical(m$status, "failed")
+    expect_null(m$session$get_memory("step_read_result"))
+    expect_false(any(grepl("private evidence|partial output", capture.output(str(m$audit_log)))))
+    expect_match(m$steps[[1]]$error_history[[1]]$error, "validation failed")
+  }
+})
+
+test_that("parallel outputs are checked in the mission process before publication", {
+  parent <- Sys.getpid()
+  record <- new.env()
+  record$checks <- 0L
+  check <- function(x) {
+    record$checks <- record$checks + 1L
+    identical(Sys.getpid(), parent) && identical(x, "good")
+  }
+  m <- create_mission("publish", steps = list(
+    create_step("a", "A", function(...) "good", parallel = TRUE, validate = check),
+    create_step("b", "B", function(...) "bad", parallel = TRUE, validate = check)
+  ))
+  m$run()
+  expect_identical(record$checks, 2L)
+  expect_identical(m$step_summary(), c(a = "done", b = "failed"))
+  expect_null(m$session$get_memory("step_b_result"))
+})
+
+test_that("changed evidence invalidates downstream memory without replaying the executor", {
+  artifact <- withr::local_tempfile()
+  path <- withr::local_tempfile()
+  state <- new.env()
+  state$n <- 0L
+  build <- function() create_mission("handoff", steps = list(
+    create_step("source", "read", function(...) {
+      state$n <- state$n + 1L
+      readLines(artifact)
+    }, validate = function(x) identical(readLines(artifact), x)),
+    create_step("report", "write", function(...) "report", depends_on = "summary"),
+    create_step("summary", "summarize", function(...) "summary", depends_on = "source"),
+    create_step("independent", "keep", function(...) "keep")
+  ))
+  writeLines("original", artifact)
+  m <- build()
+  m$run()
+  expect_identical(m$status, "succeeded")
+  m$save(path)
+  expect_true(readRDS(path)$steps[[1]]$requires_validation)
+  expect_false("validate" %in% names(readRDS(path)$steps[[1]]))
+  new <- create_mission("empty")
+  expect_error(new$resume(path), "Missing validator")
+  expect_identical(new$goal, "empty")
+  other <- build()
+  other$resume(path)
+  expect_identical(other$session$get_memory("step_report_result"), "report")
+  writeLines("revised", artifact)
+  other$run()
+  m$resume(path, retry_failed = TRUE)
+  for (obj in list(other, m)) {
+    expect_identical(obj$status, "failed")
+    expect_identical(obj$step_summary(),
+                     c(source = "failed", report = "blocked", summary = "blocked", independent = "done"))
+    for (id in c("source", "report", "summary")) {
+      expect_null(obj$session$get_memory(paste0("step_", id, "_result")))
+    }
+    expect_identical(obj$session$get_memory("step_independent_result"), "keep")
+  }
+  expect_identical(state$n, 1L)
+})

@@ -17,6 +17,8 @@ retry loop with error-history injection.
 
 \item{\code{executor}}{Agent | AgentTeam | Flow | function to perform the step.}
 
+\item{\code{validate}}{Optional trusted acceptance check on the result.}
+
 \item{\code{status}}{Current status: "pending"|"running"|"done"|"failed"|"retrying"|"blocked".}
 
 \item{\code{max_retries}}{Maximum retry attempts before escalation. Default 2.}
@@ -59,7 +61,8 @@ Initialize a MissionStep.
   max_retries = 2,
   timeout_secs = NULL,
   parallel = FALSE,
-  depends_on = NULL
+  depends_on = NULL,
+  validate = NULL
 )}\if{html}{\out{</div>}}
 }
 
@@ -79,6 +82,8 @@ Initialize a MissionStep.
 \item{\code{parallel}}{Can run in parallel with other parallel steps. Default FALSE.}
 
 \item{\code{depends_on}}{Character vector of prerequisite step IDs. Default NULL.}
+
+\item{\code{validate}}{Optional function of the returned text. See \code{\link[=create_step]{create_step()}}.}
 }
 \if{html}{\out{</div>}}
 }

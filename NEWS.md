@@ -1,5 +1,8 @@
 # aisdk.orchestration (development version)
 
+* `create_step(validate = ...)` can require independent evidence before
+  publishing a result. A stale checkpoint now invalidates dependent results
+  when a required check fails. Supply the same validators on resume.
 * Team and Flow managers now require `diagnostics = TRUE` to grant their
   built-in R execution and inspection tools. Explicit tools remain available.
   Teams honor worker models, support pinned manager tools and check required

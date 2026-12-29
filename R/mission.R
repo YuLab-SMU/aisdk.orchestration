@@ -79,6 +79,8 @@ MissionStep <- R6::R6Class(
     description = NULL,
     #' @field executor Agent | AgentTeam | Flow | function to perform the step.
     executor = NULL,
+    #' @field validate Optional trusted acceptance check on the result.
+    validate = NULL,
     #' @field status Current status: "pending"|"running"|"done"|"failed"|"retrying"|"blocked".
     status = "pending",
     #' @field max_retries Maximum retry attempts before escalation. Default 2.
@@ -106,13 +108,17 @@ MissionStep <- R6::R6Class(
     #' @param timeout_secs Optional per-step timeout. Default NULL.
     #' @param parallel Can run in parallel with other parallel steps. Default FALSE.
     #' @param depends_on Character vector of prerequisite step IDs. Default NULL.
+    #' @param validate Optional function of the returned text. See [create_step()].
     initialize = function(id,
                           description,
                           executor = NULL,
                           max_retries = 2,
                           timeout_secs = NULL,
                           parallel = FALSE,
-                          depends_on = NULL) {
+                          depends_on = NULL,
+                          validate = NULL) {
+      if (!is.null(validate) && !is.function(validate)) stop("Expected a function in validate")
+      self$validate     <- validate
       self$id           <- id
       self$description  <- description
       self$executor     <- executor
@@ -400,6 +406,7 @@ Mission <- R6::R6Class(
             timeout_secs = s$timeout_secs,
             parallel     = s$parallel,
             depends_on   = s$depends_on,
+            requires_validation = !is.null(s$validate),
             result       = s$result,
             error_history = s$error_history
           )
@@ -417,8 +424,19 @@ Mission <- R6::R6Class(
     #'   session memory. Provide the runtime model and executors at construction.
     #'   The checkpoint stores a model label, not the provider object. Treat
     #'   step results, prompts and error records as potentially sensitive.
+    #'   Reattach required validators by step ID at construction. Restored
+    #'   outputs must still pass their checks before publication. A stale
+    #'   output fails its step and blocks dependent results without replay.
     resume = function(path, retry_failed = FALSE) {
       state <- readRDS(path)
+      ids <- vapply(self$steps, function(s) s$id, "")
+      executors <- stats::setNames(lapply(self$steps, function(s) s$executor), ids)
+      validators <- stats::setNames(lapply(self$steps, function(s) s$validate), ids)
+      for (sd in state$steps) {
+        if (isTRUE(sd$requires_validation) && !is.function(validators[[sd$id]])) {
+          stop("Missing validator for checkpoint step ", sd$id)
+        }
+      }
 
       self$id         <- state$id
       self$goal       <- state$goal
@@ -427,14 +445,13 @@ Mission <- R6::R6Class(
       self$auto_plan  <- state$auto_plan
       self$audit_log  <- state$audit_log %||% list()
 
-      executors <- lapply(self$steps, function(s) s$executor)
-      names(executors) <- vapply(self$steps, function(s) s$id, "")
       if (!is.null(state$steps) && length(state$steps) > 0) {
         self$steps <- lapply(state$steps, function(sd) {
           step <- MissionStep$new(
             id           = sd$id,
             description  = sd$description,
             executor     = executors[[sd$id]] %||% self$default_executor,
+            validate     = validators[[sd$id]],
             max_retries  = sd$max_retries %||% 2,
             timeout_secs = sd$timeout_secs,
             parallel     = sd$parallel %||% FALSE,
@@ -451,9 +468,9 @@ Mission <- R6::R6Class(
               step$status <- "blocked"
             }
           }
-          private$publish_step(step)
           step
         })
+        private$restore_results()
       }
 
       private$log_event("mission_resumed", list(from_path = path))
@@ -722,6 +739,37 @@ Mission <- R6::R6Class(
       }
     },
 
+    accepts = function(step, value) {
+      if (is.null(step$validate)) return(TRUE)
+      tryCatch(isTRUE(step$validate(value)), error = function(e) FALSE)
+    },
+
+    # Recheck evidence before restoring memory, even for a previously
+    # successful run. No executor or external action is replayed here.
+    restore_results = function() {
+      for (s in self$steps) {
+        if (s$status == "done" && !private$accepts(s, s$result)) {
+          s$status <- "failed"
+          private$log_event("step_validation_failed", list(step_id = s$id, restored = TRUE))
+        }
+      }
+      repeat {
+        done <- Filter(function(s) s$status == "done", self$steps)
+        ids <- vapply(done, function(s) s$id, "")
+        stale <- Filter(function(s) !all(s$depends_on %in% ids), done)
+        if (!length(stale)) break
+        for (s in stale) {
+          s$status <- "blocked"
+          private$log_event("step_blocked", list(step_id = s$id,
+            dependencies = setdiff(s$depends_on, ids)))
+        }
+      }
+      if (any(vapply(self$steps, function(s) s$status %in% c("failed", "blocked"), TRUE))) {
+        self$status <- "failed"
+      }
+      for (s in self$steps) private$publish_step(s)
+    },
+
     # Each ready set is computed from committed results in the parent process.
     execute_all_steps = function(model) {
       steps <- self$steps
@@ -729,7 +777,7 @@ Mission <- R6::R6Class(
         if (is.null(step$executor)) step$executor <- self$default_executor
       }
       validate_mission_steps(steps)
-      for (step in steps) private$publish_step(step)
+      private$restore_results()
       ids <- vapply(steps, function(s) s$id, "")
       for (round in seq_len(3L * length(steps))) {
         done <- ids[vapply(steps, function(s) s$status == "done", TRUE)]
@@ -785,6 +833,10 @@ Mission <- R6::R6Class(
           if (!is.list(res) || (is.null(res$result) && is.null(res$error))) {
             res <- list(error = "Worker returned no result", retryable = FALSE)
           }
+          if (is.null(res$error) && !private$accepts(step, res$result)) {
+            res <- list(error = "Step validation failed", retryable = FALSE)
+            private$log_event("step_validation_failed", c(info, list(restored = FALSE)))
+          }
           if (is.null(res$error)) {
             step$status <- "done"
             step$result <- res$result
@@ -809,7 +861,8 @@ Mission <- R6::R6Class(
           private$log_event("step_failed", c(info, list(error = res$error)))
           if (!info$retryable || attempt > step$max_retries) {
             step$status <- "failed"
-            private$handle_stall(step, model)
+            # A skip marker cannot substitute for required evidence.
+            if (is.null(step$validate)) private$handle_stall(step, model)
             private$publish_step(step)
           } else {
             step$status <- "retrying"
@@ -1058,6 +1111,13 @@ create_mission <- function(goal,
 #' @param timeout_secs Optional per-step timeout in seconds. Default NULL.
 #' @param parallel If TRUE, this step may run in parallel with other parallel steps.
 #' @param depends_on Character vector of prerequisite step IDs.
+#' @param validate Optional trusted function of the step's result text. A
+#'   Mission requires a single logical TRUE before publishing the result.
+#'   Rejection or a check error fails the step without a retry or skip.
+#'   Use a read-only check of independent evidence. It runs in the mission
+#'   process after execution and again when completed work is restored.
+#'   Never execute generated code in a validator. Checkpoints record the
+#'   requirement only. Supply the function again on resume.
 #' @return A MissionStep object.
 #' @export
 #' @examples
@@ -1077,7 +1137,8 @@ create_step <- function(id,
                         max_retries = 2,
                         timeout_secs = NULL,
                         parallel = FALSE,
-                        depends_on = NULL) {
+                        depends_on = NULL,
+                        validate = NULL) {
   MissionStep$new(
     id           = id,
     description  = description,
@@ -1085,7 +1146,8 @@ create_step <- function(id,
     max_retries  = max_retries,
     timeout_secs = timeout_secs,
     parallel     = parallel,
-    depends_on   = depends_on
+    depends_on   = depends_on,
+    validate     = validate
   )
 }
 

@@ -11,7 +11,8 @@ create_step(
   max_retries = 2,
   timeout_secs = NULL,
   parallel = FALSE,
-  depends_on = NULL
+  depends_on = NULL,
+  validate = NULL
 )
 }
 \arguments{
@@ -28,6 +29,14 @@ create_step(
 \item{parallel}{If TRUE, this step may run in parallel with other parallel steps.}
 
 \item{depends_on}{Character vector of prerequisite step IDs.}
+
+\item{validate}{Optional trusted function of the step's result text. A
+Mission requires a single logical TRUE before publishing the result.
+Rejection or a check error fails the step without a retry or skip.
+Use a read-only check of independent evidence. It runs in the mission
+process after execution and again when completed work is restored.
+Never execute generated code in a validator. Checkpoints record the
+requirement only. Supply the function again on resume.}
 }
 \value{
 A MissionStep object.
