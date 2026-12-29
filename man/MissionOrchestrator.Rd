@@ -133,6 +133,8 @@ Uses callr::r_bg to launch the mission in a separate R process.
 Supply serializable executors with explicit inputs and qualified package
 calls. Live connections cannot be passed between processes. Call
 $poll_async() to collect completion or failure and release temporary files.
+On macOS this process will execute subsequent synchronous batches and
+step groups sequentially. Background missions can still run concurrently.
 }
 
 \subsection{Returns}{

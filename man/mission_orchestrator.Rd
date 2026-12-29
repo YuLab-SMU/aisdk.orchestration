@@ -12,6 +12,9 @@ Concurrency model:
 \itemize{
 \item Synchronous batch: run_all() executes up to max_concurrent missions
 simultaneously using parallel::mclapply (fork-based on Unix, sequential on Windows).
+On macOS, after launching a background mission, the calling R process
+runs subsequent synchronous batches and step groups sequentially to
+avoid leaving forked children unreaped.
 \item Async per-mission: run_async() launches a mission in a callr background process
 and returns a handle for polling.
 }

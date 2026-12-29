@@ -135,6 +135,27 @@ test_that("async workers retain executors and a child failure cannot vanish", {
     expect_false(file.exists(h$result_path))
   }
   expect_equal(length(orch$completed), 2L)
+  if (identical(Sys.info()[["sysname"]], "Darwin")) {
+    expect_identical(mission_cores(2L), 1L)
+  }
+})
+
+test_that("the no-fork fallback covers both step groups and separate orchestrators", {
+  previous <- .mission_process$no_fork_pid
+  on.exit(.mission_process$no_fork_pid <- previous, add = TRUE)
+  .mission_process$no_fork_pid <- Sys.getpid()
+  pid <- as.character(Sys.getpid())
+  steps <- function() lapply(c("a", "b"), function(id) {
+    create_step(id, "pid", function(...) as.character(Sys.getpid()), parallel = TRUE)
+  })
+  orch <- create_mission_orchestrator(max_concurrent = 2L)
+  orch$submit(make_mission(steps()))
+  orch$submit(make_mission(steps()))
+  done <- orch$run_all()
+  expect_identical(orch$status()$status, rep("succeeded", 2))
+  for (job in done) {
+    expect_identical(vapply(job$steps, function(s) s$result, ""), rep(pid, 2L))
+  }
 })
 
 test_that("mission identifiers leave the statistical RNG alone", {

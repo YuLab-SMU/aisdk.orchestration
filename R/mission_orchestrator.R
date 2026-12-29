@@ -8,6 +8,9 @@
 #' \itemize{
 #'   \item Synchronous batch: run_all() executes up to max_concurrent missions
 #'     simultaneously using parallel::mclapply (fork-based on Unix, sequential on Windows).
+#'     On macOS, after launching a background mission, the calling R process
+#'     runs subsequent synchronous batches and step groups sequentially to
+#'     avoid leaving forked children unreaped.
 #'   \item Async per-mission: run_async() launches a mission in a callr background process
 #'     and returns a handle for polling.
 #' }
@@ -144,6 +147,8 @@ MissionOrchestrator <- R6::R6Class(
     #' Supply serializable executors with explicit inputs and qualified package
     #' calls. Live connections cannot be passed between processes. Call
     #' $poll_async() to collect completion or failure and release temporary files.
+    #' On macOS this process will execute subsequent synchronous batches and
+    #' step groups sequentially. Background missions can still run concurrently.
     #' @param mission A Mission object.
     #' @param model Optional model override.
     #' @return A list with $handle (callr process), $mission_id, $checkpoint_path.
@@ -180,6 +185,9 @@ MissionOrchestrator <- R6::R6Class(
         stdout = NULL, stderr = NULL
       )
       launched <- TRUE
+      if (identical(Sys.info()[["sysname"]], "Darwin")) {
+        .mission_process$no_fork_pid <- Sys.getpid()
+      }
       mission$status <- "running"
       async_entry <- list(
         handle          = handle,

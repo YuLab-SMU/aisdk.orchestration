@@ -1,5 +1,8 @@
 # aisdk.orchestration (development version)
 
+* On macOS, after `run_async()` launches a background worker, synchronous
+  batches and step groups in the calling R process use one core to avoid
+  unreaped child processes. Background missions still run concurrently.
 * `run_all()` retains failed batch workers under their original mission
   IDs. Unconfirmed steps are blocked. An interrupted dispatch leaves later
   batches queued and records a `batch_failure` event for each lost result.

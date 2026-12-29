@@ -148,7 +148,13 @@ mission_attempt <- function(step, session, model) {
   })
 }
 
+# On macOS a fork / callr / fork sequence can leave the last children
+# unreaped until R exits. The process launching callr shares this restriction
+# across orchestrators. Independent R processes can still run concurrently.
+.mission_process <- new.env(parent = emptyenv())
+
 mission_cores <- function(n) {
+  if (identical(.mission_process$no_fork_pid, Sys.getpid())) return(1L)
   cores <- parallel::detectCores(logical = FALSE)
   if (!length(cores) || is.na(cores)) cores <- 1L
   max(1L, min(n, cores))
