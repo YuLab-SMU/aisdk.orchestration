@@ -17,13 +17,14 @@ retry loop with error-history injection.
 
 \item{\code{executor}}{Agent | AgentTeam | Flow | function to perform the step.}
 
-\item{\code{status}}{Current status: "pending"|"running"|"done"|"failed"|"retrying".}
+\item{\code{status}}{Current status: "pending"|"running"|"done"|"failed"|"retrying"|"blocked".}
 
 \item{\code{max_retries}}{Maximum retry attempts before escalation. Default 2.}
 
 \item{\code{retry_count}}{Number of retries attempted so far.}
 
-\item{\code{timeout_secs}}{Optional per-step timeout in seconds. NULL = no timeout.}
+\item{\code{timeout_secs}}{Cooperative elapsed time limit in seconds. Late
+results fail without automatic retry. NULL disables this limit.}
 
 \item{\code{parallel}}{If TRUE, this step may run concurrently with other parallel steps.}
 

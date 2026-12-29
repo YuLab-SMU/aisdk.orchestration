@@ -46,6 +46,10 @@ MissionOrchestrator <- R6::R6Class(
     initialize = function(max_concurrent = 3,
                           model = NULL,
                           session = NULL) {
+      if (!is.numeric(max_concurrent) || length(max_concurrent) != 1L ||
+          !is.finite(max_concurrent) || max_concurrent < 1 || max_concurrent != floor(max_concurrent)) {
+        rlang::abort("max_concurrent must be a positive integer.")
+      }
       self$max_concurrent  <- max_concurrent
       self$global_model    <- model
       self$global_session  <- session
@@ -62,6 +66,7 @@ MissionOrchestrator <- R6::R6Class(
       if (!inherits(mission, "Mission")) {
         rlang::abort("submit() requires a Mission object.")
       }
+      private$check_available(mission$id)
 
       # Inject global model/session if mission doesn't have them
       if (is.null(mission$model) && !is.null(self$global_model)) {
@@ -93,14 +98,13 @@ MissionOrchestrator <- R6::R6Class(
       }
 
       all_missions <- self$pending_queue
-      self$pending_queue <- list()
 
       # Ensure each mission has a model
       for (m in all_missions) {
         if (is.null(m$model) && !is.null(effective_model)) {
           m$model <- effective_model
         }
-        if (is.null(m$model)) {
+        if (is.null(m$model) && mission_needs_model(m)) {
           rlang::abort(paste0(
             "Mission '", m$id, "' has no model. ",
             "Provide model to Orchestrator or each Mission."
@@ -108,11 +112,14 @@ MissionOrchestrator <- R6::R6Class(
         }
       }
 
-      # Split into batches of max_concurrent
-      batches <- private$split_into_batches(all_missions, self$max_concurrent)
+      self$poll_async()
+      slots <- self$max_concurrent - length(self$async_handles)
+      if (slots < 1) rlang::abort("No available mission slots. Poll running missions first.")
+      self$pending_queue <- list()
+      batches <- private$split_into_batches(all_missions, slots)
 
       for (batch in batches) {
-        batch_results <- private$run_batch(batch, effective_model)
+        batch_results <- private$run_batch(batch, model)
         self$completed <- c(self$completed, batch_results)
       }
 
@@ -122,48 +129,49 @@ MissionOrchestrator <- R6::R6Class(
     #' @description Run a single Mission asynchronously in a background process.
     #' @details
     #' Uses callr::r_bg to launch the mission in a separate R process.
-    #' The mission state is serialized to a temp file, executed, and the result
-    #' is written back. Call $poll_async() to check completion.
+    #' Supply serializable executors with explicit inputs and qualified package
+    #' calls. Live connections cannot be passed between processes. Call
+    #' $poll_async() to collect completion or failure and release temporary files.
     #' @param mission A Mission object.
     #' @param model Optional model override.
     #' @return A list with $handle (callr process), $mission_id, $checkpoint_path.
     run_async = function(mission, model = NULL) {
-      if (!requireNamespace("callr", quietly = TRUE)) {
-        rlang::abort("callr package required for run_async(). Install with: install.packages('callr')")
+      if (!inherits(mission, "Mission")) rlang::abort("Expected a Mission.")
+      self$poll_async()
+      if (length(self$async_handles) >= self$max_concurrent) {
+        rlang::abort("No available mission slots. Poll running missions first.")
       }
+      private$check_available(mission$id)
 
       effective_model <- model %||% mission$model %||% self$global_model
-      if (is.null(effective_model)) {
+      if (is.null(effective_model) && mission_needs_model(mission)) {
         rlang::abort("No model specified for async mission.")
       }
       mission$model <- effective_model
 
-      # Save mission state to temp file for IPC
-      checkpoint_path <- tempfile(pattern = paste0("mission_", mission$id, "_"), fileext = ".rds")
-      mission$save(checkpoint_path)
-
+      checkpoint_path <- tempfile(pattern = "mission_", fileext = ".rds")
       result_path <- paste0(checkpoint_path, "_result.rds")
-
-      # Launch callr background process
+      launched <- FALSE
+      on.exit(if (!launched) unlink(c(checkpoint_path, result_path)))
+      mission$save(checkpoint_path)
+      # Checkpoints intentionally omit executable closures. Transport the trusted
+      # runtime object separately so per-step executors survive process startup.
       handle <- callr::r_bg(
-        func = function(checkpoint_path, result_path, pkg_lib) {
-          .libPaths(pkg_lib)
-          library(aisdk)
-          m <- Mission$new(goal = "placeholder")
-          m$resume(checkpoint_path)
+        func = function(m, path) {
+          loadNamespace("aisdk.orchestration")
           m$run()
-          m$save(result_path)
+          m$save(path)
           m$status
         },
-        args = list(
-          checkpoint_path = checkpoint_path,
-          result_path     = result_path,
-          pkg_lib         = .libPaths()
-        )
+        args = list(m = mission, path = result_path),
+        user_profile = FALSE, system_profile = FALSE, supervise = TRUE,
+        stdout = NULL, stderr = NULL
       )
-
+      launched <- TRUE
+      mission$status <- "running"
       async_entry <- list(
         handle          = handle,
+        mission_id      = mission$id,
         mission         = mission,
         checkpoint_path = checkpoint_path,
         result_path     = result_path,
@@ -185,22 +193,20 @@ MissionOrchestrator <- R6::R6Class(
         if (entry$handle$is_alive()) {
           still_running <- c(still_running, list(entry))
         } else {
-          # Process completed
-          if (file.exists(entry$result_path)) {
-            m <- Mission$new(goal = "placeholder")
-            tryCatch(
-              {
-                m$resume(entry$result_path)
-                self$completed <- c(self$completed, list(m))
-                completed_now <- c(completed_now, list(m))
-              },
-              error = function(e) {
-                warning("Failed to load async mission result: ", conditionMessage(e))
-              }
-            )
-            unlink(entry$result_path)
-          }
-          unlink(entry$checkpoint_path)
+          m <- entry$mission
+          tryCatch({
+            entry$handle$get_result()
+            m$resume(entry$result_path)
+          }, error = function(e) {
+            m$status <- "failed"
+            m$audit_log <- c(m$audit_log, list(list(
+              event = "async_failure", timestamp = Sys.time(),
+              error_message = conditionMessage(e)
+            )))
+          })
+          self$completed <- c(self$completed, list(m))
+          completed_now <- c(completed_now, list(m))
+          unlink(c(entry$checkpoint_path, entry$result_path))
         }
       }
 
@@ -279,6 +285,12 @@ MissionOrchestrator <- R6::R6Class(
   ),
 
   private = list(
+    check_available = function(id) {
+      if (any(vapply(self$pending_queue, function(m) identical(m$id, id), TRUE)) ||
+          any(vapply(self$async_handles, function(e) identical(e$mission_id, id), TRUE))) {
+        rlang::abort("Mission is already queued or running.")
+      }
+    },
 
     # Split mission list into batches
     split_into_batches = function(missions, batch_size) {
@@ -313,7 +325,7 @@ MissionOrchestrator <- R6::R6Class(
       }
 
       # Unix: parallel fork via parallel::mclapply
-      n_cores <- min(length(missions), parallel::detectCores(logical = FALSE) %||% 2)
+      n_cores <- mission_cores(length(missions))
 
       parallel::mclapply(missions, function(m) {
         tryCatch(

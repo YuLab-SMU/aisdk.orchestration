@@ -10,7 +10,9 @@ create_flow(
   registry = NULL,
   max_depth = 5,
   max_steps_per_agent = 10,
-  enable_guardrails = TRUE
+  enable_guardrails = TRUE,
+  diagnostics = FALSE,
+  max_context_tokens = 4000
 )
 }
 \arguments{
@@ -25,6 +27,10 @@ create_flow(
 \item{max_steps_per_agent}{Maximum ReAct steps per agent. Default 10.}
 
 \item{enable_guardrails}{Enable safety guardrails. Default TRUE.}
+
+\item{diagnostics}{Enable R execution and state inspection for trusted local flows.}
+
+\item{max_context_tokens}{Approximate task and context budget at four UTF-8 bytes per token.}
 }
 \value{
 A Flow object.

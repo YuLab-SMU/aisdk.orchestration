@@ -4,7 +4,13 @@
 \alias{create_team}
 \title{Create an Agent Team}
 \usage{
-create_team(name = "AgentTeam", model = NULL, session = NULL)
+create_team(
+  name = "AgentTeam",
+  model = NULL,
+  session = NULL,
+  diagnostics = FALSE,
+  manager_tools = list()
+)
 }
 \arguments{
 \item{name}{Team name.}
@@ -12,6 +18,10 @@ create_team(name = "AgentTeam", model = NULL, session = NULL)
 \item{model}{Optional default model for the team.}
 
 \item{session}{Optional shared ChatSession for the team.}
+
+\item{diagnostics}{Enable R execution and state inspection for trusted local teams.}
+
+\item{manager_tools}{Extra tools for the manager, such as pinned MCP delegates.}
 }
 \value{
 An AgentTeam object.

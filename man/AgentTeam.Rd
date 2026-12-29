@@ -37,7 +37,13 @@ R6 class representing a team of agents.
 \subsection{Method \code{new()}}{
 Initialize a new AgentTeam.
 \subsection{Usage}{
-\if{html}{\out{<div class="r">}}\preformatted{AgentTeam$new(name = "AgentTeam", model = NULL, session = NULL)}\if{html}{\out{</div>}}
+\if{html}{\out{<div class="r">}}\preformatted{AgentTeam$new(
+  name = "AgentTeam",
+  model = NULL,
+  session = NULL,
+  diagnostics = FALSE,
+  manager_tools = list()
+)}\if{html}{\out{</div>}}
 }
 
 \subsection{Arguments}{
@@ -48,6 +54,11 @@ Initialize a new AgentTeam.
 \item{\code{model}}{Optional default model for the team.}
 
 \item{\code{session}}{Optional shared ChatSession (or SharedSession).}
+
+\item{\code{diagnostics}}{Enable the manager's R execution and inspection tools
+for trusted local teams. Defaults to FALSE.}
+
+\item{\code{manager_tools}}{Explicit extra tools, such as fixed MCP delegates.}
 }
 \if{html}{\out{</div>}}
 }
@@ -98,7 +109,7 @@ Self (for chaining).
 \subsection{Method \code{run()}}{
 Run the team on a task.
 \subsection{Usage}{
-\if{html}{\out{<div class="r">}}\preformatted{AgentTeam$run(task, model = NULL, session = NULL)}\if{html}{\out{</div>}}
+\if{html}{\out{<div class="r">}}\preformatted{AgentTeam$run(task, model = NULL, session = NULL, required_tools = character())}\if{html}{\out{</div>}}
 }
 
 \subsection{Arguments}{
@@ -109,11 +120,14 @@ Run the team on a task.
 \item{\code{model}}{Model ID to use for the Manager.}
 
 \item{\code{session}}{Optional shared ChatSession (or SharedSession).}
+
+\item{\code{required_tools}}{Names of manager tools that need a successful
+execution before this task can be marked completed.}
 }
 \if{html}{\out{</div>}}
 }
 \subsection{Returns}{
-The result from the Manager agent.
+The result from the Manager agent, blocked on unconfirmed work.
 }
 }
 \if{html}{\out{<hr>}}

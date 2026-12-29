@@ -1,0 +1,208 @@
+library(aisdk)
+
+make_mission <- function(steps, ...) {
+  create_mission("test", steps, model = "test:model", auto_plan = FALSE,
+                 stall_policy = list(on_max_retries = "abort"), ...)
+}
+
+test_that("graphs fail validation before any side effects", {
+  state <- new.env()
+  state$n <- 0L
+  job <- function(...) { state$n <- state$n + 1L; "ok" }
+  a <- create_step("a", "A", job)
+  for (bad in list(
+    list(create_step("a", "repeat", job)),
+    list(create_step("x", "unknown", job, depends_on = "none")),
+    list(create_step("x", "x", job, depends_on = "y"), create_step("y", "y", job, depends_on = "x")),
+    list(create_step("x", "self", job, depends_on = "x")))) {
+    m <- make_mission(c(list(a), bad))
+    expect_error(m$run(), "Duplicate|cycle|Unknown")
+    expect_identical(m$status, "failed")
+    expect_identical(state$n, 0L)
+  }
+})
+
+test_that("blocked downstream steps do not run or mask a partial output", {
+  partial <- list(text = "looks done", task_state = list(status = "blocked",
+    details = list(stop_reason = "length", retryable = TRUE),
+    budget = list(tool_calls_started = 1L)))
+  for (parallel in c(FALSE, TRUE)) {
+    m <- make_mission(list(
+      create_step("a", "A", function(...) partial, parallel = parallel),
+      create_step("b", "B", function(...) "independent", parallel = parallel),
+      create_step("c", "C", function(...) stop("must not run"), depends_on = "a")
+    ))
+    m$run()
+    expect_identical(m$status, "failed")
+    expect_identical(m$step_summary(), c(a = "failed", b = "done", c = "blocked"))
+    expect_identical(m$steps[[1]]$retry_count, 0L)
+    expect_null(m$session$get_memory("step_a_result"))
+    expect_identical(m$session$get_memory("step_b_result"), "independent")
+    expect_length(m$steps[[3]]$error_history, 0L)
+  }
+})
+
+test_that("parallel attempts use the same retry and parent hook contract", {
+  state <- new.env()
+  state$events <- character()
+  hooks <- create_mission_hooks(on_step_start = function(step, attempt) {
+    state$events <- c(state$events, paste(step$id, attempt))
+  })
+  m <- make_mission(list(
+    create_step("a", "retry", function(t, s, c) {
+      if (is.null(c)) stop("temporary")
+      if (!grepl("temporary", c)) stop("no context")
+      "recovered"
+    }, parallel = TRUE, max_retries = 1),
+    create_step("b", "independent", function(...) "B", parallel = TRUE),
+    create_step("c", "join", function(t, s, c) {
+      paste(s$get_memory("step_a_result"), s$get_memory("step_b_result"))
+    }, depends_on = c("a", "b"))
+  ), hooks = hooks)
+  m$run()
+  expect_identical(m$status, "succeeded")
+  expect_identical(state$events, c("a 1", "b 1", "a 2", "c 1"))
+  expect_identical(m$steps[[3]]$result, "recovered B")
+  expect_identical(m$steps[[1]]$retry_count, 1L)
+  expect_length(Filter(function(e) e$event == "retry_success", m$audit_log), 1L)
+})
+
+test_that("time budgets execute normal steps, reject late results and leave the next step usable", {
+  m <- make_mission(list(
+    create_step("a", "quick", function(...) "ok", timeout_secs = 5),
+    create_step("b", "late", function(...) { Sys.sleep(0.08); "too late" }, timeout_secs = 0.02),
+    create_step("c", "last", function(...) "ok")
+  ))
+  m$run()
+  expect_identical(m$step_summary(), c(a = "done", b = "failed", c = "done"))
+  expect_match(m$steps[[2]]$error_history[[1]]$error, "timeout")
+  expect_identical(m$steps[[2]]$retry_count, 0L)
+})
+
+test_that("resume restores completed inputs and requires opt-in to replay interrupted work", {
+  path <- withr::local_tempfile()
+  m <- make_mission(list(create_step("a", "A"), create_step("b", "B", depends_on = "a")))
+  m$steps[[1]]$result <- "kept"
+  m$steps[[1]]$status <- "done"
+  m$steps[[2]]$status <- "running"
+  m$model <- MockModel$new()
+  m$save(path)
+  expect_type(readRDS(path)$model, "character")
+  next_m <- make_mission(NULL, executor = function(t, s, c) s$get_memory("step_a_result"))
+  next_m$resume(path)
+  next_m$run()
+  expect_identical(next_m$step_summary(), c(a = "done", b = "blocked"))
+  next_m$resume(path, retry_failed = TRUE)
+  next_m$run()
+  expect_identical(next_m$status, "succeeded")
+  expect_identical(next_m$steps[[2]]$result, "kept")
+})
+
+test_that("auto-plans enforce the graph including forward references and terminal status", {
+  plan <- '[{"id":"b","description":"second","depends_on":["a"]},{"id":"a","description":"first"}]'
+  for (reason in c("stop", "length")) {
+    model <- MockModel$new(list(list(text = plan, finish_reason = reason)))
+    m <- create_mission("plan", model = model, executor = function(t, s, c) {
+      if (t == "second") return(s$get_memory("step_a_result"))
+      "first"
+    })
+    if (reason == "length") {
+      expect_error(m$run(), "Worker stopped")
+      expect_identical(m$status, "failed")
+    } else {
+      m$run()
+      expect_identical(m$steps[[1]]$result, "first")
+    }
+  }
+})
+
+test_that("async workers retain executors and a child failure cannot vanish", {
+  skip_if_not_installed("aisdk.orchestration")
+  orch <- create_mission_orchestrator(max_concurrent = 1L)
+  for (valid in c(TRUE, FALSE)) {
+    m <- make_mission(list(create_step("a", "A", if (valid) function(...) "from child")))
+    h <- orch$run_async(m)
+    on.exit(if (h$handle$is_alive()) h$handle$kill(), add = TRUE)
+    expect_identical(h$mission_id, m$id)
+    h$handle$wait(timeout = 30000)
+    res <- orch$poll_async()
+    expect_equal(res$still_running, 0L)
+    expect_length(res$completed, 1L)
+    expect_identical(m$status, if (valid) "succeeded" else "failed")
+    if (valid) expect_identical(m$steps[[1]]$result, "from child")
+    if (!valid) expect_true(any(vapply(m$audit_log, function(e) e$event == "async_failure", TRUE)))
+    expect_false(file.exists(h$checkpoint_path))
+    expect_false(file.exists(h$result_path))
+  }
+  expect_equal(length(orch$completed), 2L)
+})
+
+test_that("mission identifiers leave the statistical RNG alone", {
+  set.seed(17)
+  state <- .Random.seed
+  first <- make_mission(NULL)
+  second <- make_mission(NULL)
+  expect_false(identical(first$id, second$id))
+  expect_identical(state, .Random.seed)
+})
+
+test_that("manual function pipelines run without a model and use the default executor", {
+  m <- create_mission("local", steps = list(create_step("a", "A")),
+                      executor = function(...) "done locally")
+  orch <- create_mission_orchestrator()
+  orch$submit(m)
+  orch$run_all()
+  expect_identical(m$status, "succeeded")
+  expect_identical(m$steps[[1]]$result, "done locally")
+  expect_null(m$model)
+})
+
+test_that("reused sessions expose only committed results for this mission's keys", {
+  session <- create_shared_session()
+  session$set_memory("unrelated", "keep")
+  for (policy in c("abort", "skip")) {
+    session$set_memory("step_a_result", "stale")
+    session$set_memory("step_b_result", "stale")
+    m <- create_mission("reuse", session = session, steps = list(
+      create_step("a", "A", function(t, s, c) {
+        if (!is.null(s$get_memory("step_a_result"))) return("stale")
+        stop("unavailable")
+      }, max_retries = 0L),
+      create_step("b", "B", function(t, s, c) s$get_memory("step_a_result"), depends_on = "a")
+    ), stall_policy = list(on_max_retries = policy))
+    m$run()
+    if (policy == "abort") {
+      expect_identical(m$step_summary(), c(a = "failed", b = "blocked"))
+      expect_null(session$get_memory("step_a_result"))
+      expect_null(session$get_memory("step_b_result"))
+    } else {
+      expect_identical(m$step_summary(), c(a = "done", b = "done"))
+      expect_match(session$get_memory("step_b_result"), "SKIPPED")
+    }
+    expect_identical(session$get_memory("unrelated"), "keep")
+  }
+})
+
+test_that("auto-planners must supply literal JSON and unambiguous step fields", {
+  file <- withr::local_tempfile()
+  writeLines('[{"id":"a","description":"first"}]', file)
+  for (plan in c(file, '[{"id":"a","id":"b","description":"first"}]',
+                 '[{"identifier":"a","description":"first"}]')) {
+    model <- MockModel$new(list(list(text = plan, finish_reason = "stop")))
+    m <- create_mission("plan", model = model, executor = function(...) "unexpected")
+    expect_error(m$run(), "Mission planning failed")
+    expect_identical(m$status, "failed")
+  }
+})
+
+test_that("a pending mission cannot also start in another slot", {
+  orch <- create_mission_orchestrator(max_concurrent = 2L)
+  m <- create_mission("once", steps = list(create_step("a", "A", function(...) "ok")))
+  orch$submit(m)
+  expect_error(orch$submit(m), "already queued")
+  expect_error(orch$run_async(m), "already queued")
+  expect_length(orch$pending_queue, 1L)
+  expect_length(orch$async_handles, 0L)
+  orch$run_all()
+  expect_length(orch$completed, 1L)
+})

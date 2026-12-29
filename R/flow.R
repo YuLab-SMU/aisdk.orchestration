@@ -23,21 +23,24 @@ Flow <- R6::R6Class(
     #' @param registry Optional AgentRegistry for agent lookup.
     #' @param max_depth Maximum delegation depth. Default 5.
     #' @param max_steps_per_agent Maximum ReAct steps per agent. Default 10.
-    #' @param max_context_tokens Maximum context tokens per delegation. Default 4000.
+    #' @param max_context_tokens Approximate delegation budget for the task
+    #'   and explicit context. Allows four UTF-8 bytes per token. Default 4000.
     #' @param enable_guardrails Enable safety guardrails. Default TRUE.
+    #' @param diagnostics Enable R execution and state inspection for trusted local flows.
     initialize = function(session,
                           model = NULL,
                           registry = NULL,
                           max_depth = 5,
                           max_steps_per_agent = 10,
                           max_context_tokens = 4000,
-                          enable_guardrails = TRUE) {
+                          enable_guardrails = TRUE,
+                          diagnostics = FALSE) {
       if (!inherits(session, "ChatSession")) {
         rlang::abort("Flow requires a ChatSession object.")
       }
 
       private$.session <- session
-      private$.model <- model %||% session$get_model_id()
+      private$.model <- model %||% session_model(session)
 
       if (is.null(private$.model)) {
         rlang::abort("model must be provided or configured in the session.")
@@ -47,6 +50,7 @@ Flow <- R6::R6Class(
       private$.max_steps <- max_steps_per_agent
       private$.max_context_tokens <- max_context_tokens
       private$.enable_guardrails <- enable_guardrails
+      private$.diagnostics <- isTRUE(diagnostics)
       private$.stack <- list()
       private$.current_agent <- NULL
       private$.global_context <- NULL
@@ -105,23 +109,36 @@ Flow <- R6::R6Class(
       if (private$.enable_guardrails) {
         guardrail_result <- private$check_guardrails(agent, task, context)
         if (!guardrail_result$allowed) {
-          return(paste0("[GUARDRAIL] ", guardrail_result$reason))
+          private$record_delegation(delegation_id, agent$name, task, start_time,
+                                    error = guardrail_result$reason)
+          return(structure(paste0("[GUARDRAIL] ", guardrail_result$reason),
+                           class = c("aisdk_delegation_refusal", "character")))
         }
       }
 
       # Check depth limit
-      if (self$depth() >= private$.max_depth) {
+      if (private$.active_delegations >= private$.max_depth) {
         private$record_delegation(delegation_id, agent$name, task, start_time,
           error = "Max depth exceeded"
         )
-        return(paste0(
+        return(structure(paste0(
           "[DELEGATION ERROR] Maximum delegation depth (",
           private$.max_depth,
           ") reached. Cannot delegate further. Please complete the task directly."
-        ))
+        ), class = c("aisdk_delegation_refusal", "character")))
       }
 
-      # Update session context if SharedSession
+      previous <- private$.current_agent
+      saved_stack <- private$.stack
+      count <- private$.active_delegations
+      output <- NULL
+      pushed <- FALSE
+      on.exit({
+        private$.current_agent <- previous
+        private$.stack <- saved_stack
+        private$.active_delegations <- count
+        if (pushed) private$.session$pop_context(output)
+      })
       if (inherits(private$.session, "SharedSession")) {
         private$.session$push_context(
           agent_name = agent$name,
@@ -132,6 +149,7 @@ Flow <- R6::R6Class(
             NULL
           }
         )
+        pushed <- TRUE
       }
 
       # Build recursive context with enhanced information
@@ -169,52 +187,23 @@ Flow <- R6::R6Class(
         private$.session$set_memory(paste0("delegation_", delegation_id), log_data)
       }
 
-      # Execute the delegate agent
-      result <- tryCatch(
-        {
-          agent$run(
-            task = task,
-            session = private$.session,
-            context = recursive_context,
-            model = private$.model,
-            max_steps = private$.max_steps
-          )
-        },
-        error = function(e) {
-          list(text = paste0("[AGENT ERROR] ", agent$name, " failed: ", conditionMessage(e)))
-        }
+      outcome <- tryCatch(
+        worker_text(agent$run(
+          task = task, session = private$.session, context = recursive_context,
+          model = worker_model(agent$model %||% private$.model), max_steps = private$.max_steps
+        )),
+        error = function(e) e
       )
-
-      # Pop the stack
-      if (length(private$.stack) > 0) {
-        restored <- private$.stack[[length(private$.stack)]]
-        private$.current_agent <- restored$agent
-        private$.stack <- private$.stack[-length(private$.stack)]
-      } else {
-        private$.current_agent <- NULL
+      if (inherits(outcome, "error")) {
+        private$record_delegation(delegation_id, agent$name, task, start_time,
+                                  error = conditionMessage(outcome))
+        stop(outcome)
       }
-
-      # Update session context if SharedSession
-      if (inherits(private$.session, "SharedSession")) {
-        private$.session$pop_context(result$text)
-      }
-
-      private$.active_delegations <- private$.active_delegations - 1
-
-      # Record delegation history
-      private$record_delegation(
-        delegation_id, agent$name, task, start_time,
-        result = result$text
-      )
-
-      # Cache result for potential reuse
+      output <- outcome
+      private$record_delegation(delegation_id, agent$name, task, start_time, result = output)
       cache_key <- digest::digest(list(agent = agent$name, task = task))
-      private$.result_cache[[cache_key]] <- list(
-        result = result$text,
-        timestamp = Sys.time()
-      )
-
-      result$text %||% "[Agent completed but returned no text]"
+      private$.result_cache[[cache_key]] <- list(result = output, timestamp = Sys.time())
+      output
     },
 
     #' @description Generate the delegate_task tool for manager agents.
@@ -256,6 +245,7 @@ Flow <- R6::R6Class(
           ),
           .required = c("agent_name", "task")
         ),
+        meta = list(delegatable = FALSE, validate_arguments = TRUE),
         execute = function(args) {
           agent_name <- args$agent_name
           task <- args$task
@@ -264,14 +254,13 @@ Flow <- R6::R6Class(
 
           # Validate agent exists
           if (!registry_ref$has(agent_name)) {
-            return(paste0(
-              "[ERROR] Agent '", agent_name, "' not found. ",
-              "Available agents: ", paste(registry_ref$list_agents(), collapse = ", ")
-            ))
+            rlang::abort("Unknown delegation target.")
           }
 
           agent <- registry_ref$get(agent_name)
-          flow_ref$delegate(agent, task, context, priority)
+          value <- flow_ref$delegate(agent, task, context, priority)
+          if (inherits(value, "aisdk_delegation_refusal")) rlang::abort(as.character(value))
+          value
         }
       )
     },
@@ -294,8 +283,9 @@ Flow <- R6::R6Class(
         private$.session$set_global_task(task)
       }
 
-      # Set current agent
+      previous <- private$.current_agent
       private$.current_agent <- agent
+      on.exit(private$.current_agent <- previous)
 
       # Generate delegation tools
       delegate_tools <- list()
@@ -315,7 +305,7 @@ Flow <- R6::R6Class(
       # primitives. The introspect tools let the manager re-run opaque sub-agent
       # results in a clean R subprocess (captures real stderr / value / error)
       # and inspect the live session state, without re-delegating blindly.
-      introspect_tools <- create_r_introspect_tools()
+      introspect_tools <- if (private$.diagnostics) create_r_introspect_tools() else list()
       existing_names <- vapply(c(agent$tools, delegate_tools),
                                function(t) t$name, character(1))
       introspect_tools <- Filter(function(t) !(t$name %in% existing_names),
@@ -324,7 +314,7 @@ Flow <- R6::R6Class(
 
       # Run the primary agent
       result <- generate_text(
-        model = private$.model,
+        model = worker_model(private$.model),
         prompt = task,
         system = private$build_enhanced_manager_prompt(agent),
         tools = all_tools,
@@ -332,10 +322,7 @@ Flow <- R6::R6Class(
         session = private$.session
       )
 
-      # Clear current agent
-      private$.current_agent <- NULL
-
-      result
+      check_delegations(result, vapply(delegate_tools, function(t) t$name, ""))
     },
 
     # =========================================================================
@@ -406,7 +393,7 @@ Flow <- R6::R6Class(
     #' @description Print method for Flow.
     print = function() {
       cat("<Flow>\n")
-      cat("  Model:", private$.model, "\n")
+      cat("  Model:", model_label(private$.model), "\n")
       cat("  Stack depth:", self$depth(), "/", private$.max_depth, "\n")
       cat("  Active delegations:", private$.active_delegations, "\n")
       cat("  Guardrails:", if (private$.enable_guardrails) "enabled" else "disabled", "\n")
@@ -433,16 +420,14 @@ Flow <- R6::R6Class(
     .max_steps = 10,
     .max_context_tokens = 4000,
     .enable_guardrails = TRUE,
+    .diagnostics = FALSE,
     .delegation_history = NULL,
     .result_cache = NULL,
     .active_delegations = 0,
 
     # Generate unique delegation ID
     generate_delegation_id = function() {
-      paste0(
-        "del_", format(Sys.time(), "%Y%m%d%H%M%S"), "_",
-        sample(1000:9999, 1)
-      )
+      orchestration_id("del_")
     },
 
     # Record delegation in history
@@ -451,6 +436,7 @@ Flow <- R6::R6Class(
         id = id,
         agent = agent,
         task = substr(task, 1, 200),
+        task_hash = digest::digest(task),
         depth = self$depth(),
         start_time = start_time,
         end_time = Sys.time(),
@@ -463,6 +449,16 @@ Flow <- R6::R6Class(
 
     # Check guardrails before delegation
     check_guardrails = function(agent, task, context) {
+      # Apply the documented budget to the explicit task and extra context.
+      # Byte count is conservative for multilingual text and code.
+      if (!single_text(task) || (!is.null(context) &&
+          (!is.character(context) || length(context) != 1L || is.na(context)))) {
+        return(list(allowed = FALSE, reason = "Invalid task or context."))
+      }
+      bytes <- sum(nchar(enc2utf8(c(task, context)), type = "bytes"))
+      if (bytes > 4 * private$.max_context_tokens) {
+        return(list(allowed = FALSE, reason = "Delegated task and context exceed the budget."))
+      }
       # Check for recursive delegation patterns
       recent <- tail(private$.delegation_history, 5)
       if (length(recent) >= 3) {
@@ -484,7 +480,7 @@ Flow <- R6::R6Class(
       # Check task similarity (prevent duplicate work)
       task_hash <- digest::digest(task)
       for (h in recent) {
-        if (!is.null(h$task) && digest::digest(h$task) == task_hash) {
+        if (is.null(h$error) && identical(h$agent, agent$name) && identical(h$task_hash, task_hash)) {
           return(list(
             allowed = FALSE,
             reason = "Duplicate task detected. This exact task was recently delegated."
@@ -563,14 +559,16 @@ Flow <- R6::R6Class(
       parts <- c(parts, "- Handle errors gracefully and retry with different approaches")
       parts <- c(parts, paste0("- Maximum delegation depth: ", private$.max_depth))
 
-      parts <- c(parts, "", "[DIAGNOSTIC SAFETY NET]")
-      parts <- c(parts, "When a sub-agent returns an opaque R error -- 'non-zero exit status',")
-      parts <- c(parts, "'installation failed', lost stderr, locale/encoding noise -- use the")
-      parts <- c(parts, "available `r_eval` tool to re-run the suspect command in a clean")
-      parts <- c(parts, "subprocess (captures stdout/stderr from grandchildren, messages,")
-      parts <- c(parts, "warnings, value, error), and `r_session_state` to inspect")
-      parts <- c(parts, "libpaths/repos/env vars before re-delegating. The bundled `r-debug`")
-      parts <- c(parts, "skill catalogs symptom-to-root-cause mappings; load it on demand.")
+      if (private$.diagnostics) {
+        parts <- c(parts, "", "[DIAGNOSTIC SAFETY NET]")
+        parts <- c(parts, "When a sub-agent returns an opaque R error -- 'non-zero exit status',")
+        parts <- c(parts, "'installation failed', lost stderr, locale/encoding noise -- use the")
+        parts <- c(parts, "available `r_eval` tool to re-run the suspect command in a clean")
+        parts <- c(parts, "subprocess (captures stdout/stderr from grandchildren, messages,")
+        parts <- c(parts, "warnings, value, error), and `r_session_state` to inspect")
+        parts <- c(parts, "libpaths/repos/env vars before re-delegating. The bundled `r-debug`")
+        parts <- c(parts, "skill catalogs symptom-to-root-cause mappings; load it on demand.")
+      }
 
       # Registry prompt section
       if (!is.null(private$.registry)) {
@@ -598,6 +596,8 @@ Flow <- R6::R6Class(
 #' @param max_depth Maximum delegation depth. Default 5.
 #' @param max_steps_per_agent Maximum ReAct steps per agent. Default 10.
 #' @param enable_guardrails Enable safety guardrails. Default TRUE.
+#' @param diagnostics Enable R execution and state inspection for trusted local flows.
+#' @param max_context_tokens Approximate task and context budget at four UTF-8 bytes per token.
 #' @return A Flow object.
 #' @export
 #' @examples
@@ -627,14 +627,18 @@ create_flow <- function(session,
                         registry = NULL,
                         max_depth = 5,
                         max_steps_per_agent = 10,
-                        enable_guardrails = TRUE) {
+                        enable_guardrails = TRUE,
+                        diagnostics = FALSE,
+                        max_context_tokens = 4000) {
   Flow$new(
     session = session,
     model = model,
     registry = registry,
     max_depth = max_depth,
     max_steps_per_agent = max_steps_per_agent,
-    enable_guardrails = enable_guardrails
+    enable_guardrails = enable_guardrails,
+    diagnostics = diagnostics,
+    max_context_tokens = max_context_tokens
   )
 }
 

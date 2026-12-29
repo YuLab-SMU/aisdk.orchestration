@@ -84,7 +84,7 @@ Initialize a new Mission.
 \item{\code{steps}}{Optional list of \code{MissionStep} objects. If NULL and
 auto_plan=TRUE, the LLM plans them.}
 
-\item{\code{model}}{Default model ID (e.g., "anthropic:claude-opus-4-6").}
+\item{\code{model}}{Default model ID. Optional for manual function-only steps.}
 
 \item{\code{executor}}{Default executor for all steps (Agent, AgentTeam, Flow, or function).
 Used for auto-planned steps when no per-step executor is specified.}
@@ -146,20 +146,24 @@ Save mission state to a file for later resumption.
 \subsection{Method \code{resume()}}{
 Resume a Mission from a saved checkpoint.
 \subsection{Usage}{
-\if{html}{\out{<div class="r">}}\preformatted{Mission$resume(path)}\if{html}{\out{</div>}}
+\if{html}{\out{<div class="r">}}\preformatted{Mission$resume(path, retry_failed = FALSE)}\if{html}{\out{</div>}}
 }
 
 \subsection{Arguments}{
 \if{html}{\out{<div class="arguments">}}
 \describe{
 \item{\code{path}}{File path to a previously saved mission state (.rds).}
+
+\item{\code{retry_failed}}{Explicitly allow replay of failed, blocked or
+interrupted steps after reviewing any side effects. Default FALSE.}
 }
 \if{html}{\out{</div>}}
 }
 \subsection{Details}{
-Steps that are already "done" are skipped. Pending/failed/retrying
-steps are re-executed. The executor must be re-attached via $set_executor()
-or by providing a default_executor at Mission creation.
+Only read trusted RDS files. Completed results are restored to
+session memory. Provide the runtime model and executors at construction.
+The checkpoint stores a model label, not the provider object. Treat
+step results, prompts and error records as potentially sensitive.
 }
 
 }

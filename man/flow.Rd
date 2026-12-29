@@ -45,7 +45,8 @@ Initialize a new Flow.
   max_depth = 5,
   max_steps_per_agent = 10,
   max_context_tokens = 4000,
-  enable_guardrails = TRUE
+  enable_guardrails = TRUE,
+  diagnostics = FALSE
 )}\if{html}{\out{</div>}}
 }
 
@@ -62,9 +63,12 @@ Initialize a new Flow.
 
 \item{\code{max_steps_per_agent}}{Maximum ReAct steps per agent. Default 10.}
 
-\item{\code{max_context_tokens}}{Maximum context tokens per delegation. Default 4000.}
+\item{\code{max_context_tokens}}{Approximate delegation budget for the task
+and explicit context. Allows four UTF-8 bytes per token. Default 4000.}
 
 \item{\code{enable_guardrails}}{Enable safety guardrails. Default TRUE.}
+
+\item{\code{diagnostics}}{Enable R execution and state inspection for trusted local flows.}
 }
 \if{html}{\out{</div>}}
 }

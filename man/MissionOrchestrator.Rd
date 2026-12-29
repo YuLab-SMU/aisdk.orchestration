@@ -128,8 +128,9 @@ Run a single Mission asynchronously in a background process.
 }
 \subsection{Details}{
 Uses callr::r_bg to launch the mission in a separate R process.
-The mission state is serialized to a temp file, executed, and the result
-is written back. Call $poll_async() to check completion.
+Supply serializable executors with explicit inputs and qualified package
+calls. Live connections cannot be passed between processes. Call
+$poll_async() to collect completion or failure and release temporary files.
 }
 
 \subsection{Returns}{

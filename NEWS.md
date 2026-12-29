@@ -1,3 +1,16 @@
+# aisdk.orchestration (development version)
+
+* Team and Flow managers now require `diagnostics = TRUE` to grant their
+  built-in R execution and inspection tools. Explicit tools remain available.
+  Teams honor worker models, support pinned manager tools and check required
+  delegation outcomes. Flow records failed delegations and restores its stack.
+* Missions validate the full dependency graph, propagate blocked steps and
+  consume declared inputs. Parallel retries now use the same hooks as serial
+  retries. Timeouts and unconfirmed agent work are not automatically replayed.
+* Checkpoints restore completed inputs. Explicitly request `retry_failed = TRUE`
+  after checking side effects. Background missions retain serializable
+  executors and report process failures through the orchestrator.
+
 # aisdk.orchestration 0.1.0
 
 * First release. Adds a multi-agent orchestration layer for the `aisdk`
