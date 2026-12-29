@@ -1,5 +1,8 @@
 # aisdk.orchestration (development version)
 
+* `run_all()` retains failed batch workers under their original mission
+  IDs. Unconfirmed steps are blocked. An interrupted dispatch leaves later
+  batches queued and records a `batch_failure` event for each lost result.
 * `create_step(validate = ...)` can require independent evidence before
   publishing a result. A stale checkpoint now invalidates dependent results
   when a required check fails. Supply the same validators on resume.

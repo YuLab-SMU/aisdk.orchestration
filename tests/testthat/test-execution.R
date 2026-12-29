@@ -146,6 +146,49 @@ test_that("mission identifiers leave the statistical RNG alone", {
   expect_identical(state, .Random.seed)
 })
 
+test_that("lost batch workers cannot disappear or borrow another mission's result", {
+  good <- make_mission(list(create_step("ok", "OK", function(...) "value")))
+  good$run()
+  for (raw in list(NULL, structure("internal detail", class = "try-error"), good)) {
+    lost <- make_mission(list(create_step("once", "once", function(...) "unexpected")))
+    result <- collect_mission_batch(list(lost, good), list(raw, good))
+    expect_identical(result, list(lost, good))
+    expect_identical(lost$status, "failed")
+    expect_identical(lost$steps[[1]]$status, "blocked")
+    expect_identical(lost$audit_log[[1]]$event, "batch_failure")
+    expect_false(grepl("internal detail", lost$audit_log[[1]]$error_message))
+    expect_identical(good$status, "succeeded")
+  }
+})
+
+test_that("an interrupted batch stays observable and does not replay or lose queued work", {
+  orch <- create_mission_orchestrator(max_concurrent = 1L)
+  state <- new.env()
+  state$calls <- 0L
+  first <- make_mission(list(create_step("a", "first", function(...) {
+    state$calls <- state$calls + 1L
+    state$visible <- orch$status()$id
+    state$duplicate <- tryCatch(orch$submit(first), error = conditionMessage)
+    signalCondition(structure(list(message = "dispatch interrupted"),
+                              class = c("test_interrupt", "interrupt", "condition")))
+    "unexpected"
+  })))
+  next_job <- make_mission(list(create_step("b", "next", function(...) "ok")))
+  orch$submit(first)$submit(next_job)
+  interrupted <- tryCatch(orch$run_all(), test_interrupt = function(e) TRUE)
+  expect_true(interrupted)
+  expect_setequal(state$visible, c(first$id, next_job$id))
+  expect_match(state$duplicate, "already queued")
+  expect_length(orch$running, 0L)
+  expect_identical(orch$pending_queue, list(next_job))
+  expect_identical(orch$completed, list(first))
+  expect_identical(first$status, "failed")
+  expect_identical(first$steps[[1]]$status, "blocked")
+  orch$run_all()
+  expect_identical(orch$status()$status, c("failed", "succeeded"))
+  expect_identical(state$calls, 1L)
+})
+
 test_that("manual function pipelines run without a model and use the default executor", {
   m <- create_mission("local", steps = list(create_step("a", "A")),
                       executor = function(...) "done locally")

@@ -101,7 +101,9 @@ Run all submitted missions respecting the concurrency limit.
 \subsection{Details}{
 Missions are executed in batches of max_concurrent. Within each batch,
 missions run in parallel (via parallel::mclapply on Unix, sequentially
-on Windows). Completed missions are moved to $completed.
+on Windows). The completed list includes failed missions. A worker
+that exits without returning its mission is recorded as failed with a
+batch_failure audit event. Inspect each status before using results.
 }
 
 \subsection{Returns}{

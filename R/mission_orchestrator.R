@@ -86,11 +86,14 @@ MissionOrchestrator <- R6::R6Class(
     #' @details
     #' Missions are executed in batches of max_concurrent. Within each batch,
     #' missions run in parallel (via parallel::mclapply on Unix, sequentially
-    #' on Windows). Completed missions are moved to $completed.
+    #' on Windows). The completed list includes failed missions. A worker
+    #' that exits without returning its mission is recorded as failed with a
+    #' batch_failure audit event. Inspect each status before using results.
     #' @param model Optional model override for all missions in this run.
     #' @return Invisibly returns the list of completed `Mission` objects.
     run_all = function(model = NULL) {
       effective_model <- model %||% self$global_model
+      if (length(self$running)) rlang::abort("A batch is already running.")
 
       if (length(self$pending_queue) == 0) {
         message("[MissionOrchestrator] No missions in queue.")
@@ -115,12 +118,21 @@ MissionOrchestrator <- R6::R6Class(
       self$poll_async()
       slots <- self$max_concurrent - length(self$async_handles)
       if (slots < 1) rlang::abort("No available mission slots. Poll running missions first.")
-      self$pending_queue <- list()
       batches <- private$split_into_batches(all_missions, slots)
-
+      # A dispatch error or interrupt leaves future batches queued. Never
+      # automatically repeat a batch whose side effects are unknown.
+      on.exit({
+        if (length(self$running)) {
+          self$completed <- c(self$completed, collect_mission_batch(self$running, list()))
+          self$running <- list()
+        }
+      }, add = TRUE)
       for (batch in batches) {
-        batch_results <- private$run_batch(batch, model)
-        self$completed <- c(self$completed, batch_results)
+        self$running <- batch
+        self$pending_queue <- self$pending_queue[-seq_along(batch)]
+        results <- private$run_batch(batch, model)
+        self$completed <- c(self$completed, collect_mission_batch(batch, results))
+        self$running <- list()
       }
 
       invisible(self$completed)
@@ -138,7 +150,7 @@ MissionOrchestrator <- R6::R6Class(
     run_async = function(mission, model = NULL) {
       if (!inherits(mission, "Mission")) rlang::abort("Expected a Mission.")
       self$poll_async()
-      if (length(self$async_handles) >= self$max_concurrent) {
+      if (length(self$running) || length(self$async_handles) >= self$max_concurrent) {
         rlang::abort("No available mission slots. Poll running missions first.")
       }
       private$check_available(mission$id)
@@ -244,6 +256,7 @@ MissionOrchestrator <- R6::R6Class(
     status = function() {
       all_missions <- c(
         self$pending_queue,
+        self$running,
         self$completed,
         lapply(self$async_handles, function(e) e$mission)
       )
@@ -287,6 +300,7 @@ MissionOrchestrator <- R6::R6Class(
   private = list(
     check_available = function(id) {
       if (any(vapply(self$pending_queue, function(m) identical(m$id, id), TRUE)) ||
+          any(vapply(self$running, function(m) identical(m$id, id), TRUE)) ||
           any(vapply(self$async_handles, function(e) identical(e$mission_id, id), TRUE))) {
         rlang::abort("Mission is already queued or running.")
       }
@@ -338,10 +352,34 @@ MissionOrchestrator <- R6::R6Class(
             m
           }
         )
-      }, mc.cores = n_cores)
+      }, mc.cores = n_cores, mc.preschedule = FALSE)
     }
   )
 )
+
+# mclapply may return NULL or a try-error for a lost process. Keep the
+# submitted identity in the same slot so failures remain visible in status().
+collect_mission_batch <- function(batch, results) {
+  lapply(seq_along(batch), function(i) {
+    original <- batch[[i]]
+    result <- if (i <= length(results)) results[[i]]
+    if (inherits(result, "Mission") && identical(result$id, original$id) &&
+        (identical(result$status, "succeeded") || identical(result$status, "failed"))) {
+      return(result)
+    }
+    original$status <- "failed"
+    for (step in original$steps) {
+      if (step$status %in% c("pending", "running", "retrying")) {
+        step$status <- "blocked"
+      }
+    }
+    original$audit_log <- c(original$audit_log, list(list(
+      event = "batch_failure", timestamp = Sys.time(),
+      error_message = "Batch worker returned no confirmed mission result."
+    )))
+    original
+  })
+}
 
 #' @title Create a Mission Orchestrator
 #' @description
