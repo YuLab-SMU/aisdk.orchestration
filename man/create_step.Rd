@@ -42,8 +42,14 @@ requirement only. Supply the function again on resume.}
 \item{isolated}{Pass a list to use an Agent's \code{run_isolated()} with fresh
 history and no inherited tools. Defaults to NULL for ordinary execution.
 Allowed options are \code{allowed_tools}, \code{max_turns}, \code{max_tool_calls},
-\code{max_tokens}, \code{timeout}, \code{reserve_final_turn}, \code{recover}, \code{checkpoint}
-and \code{repair_hint}. With a compatible aisdk, \code{recover} permits one
+\code{max_tokens}, \code{timeout}, \code{reserve_final_turn}, \code{recover}, \code{checkpoint},
+\code{compact_report}, \code{require_claims} and \code{repair_hint}. When
+\code{require_claims = TRUE}, return an aisdk \code{verify_claims()} verdict
+directly from \code{validate}. Ordinary TRUE cannot substitute for a claim
+check in the worker, on publication or on resume. Reattach the same
+evidence rules on resume. Use \code{compact_report = TRUE} only with a
+self-contained checkpoint. These options require a compatible aisdk.
+With a compatible aisdk, \code{recover} permits one
 safe model-request retry. A read-only \code{checkpoint()} returns NULL when
 pending or stable checked evidence (up to 8192 characters) for this
 exact step and its inputs. With feedback support in aisdk, it can also

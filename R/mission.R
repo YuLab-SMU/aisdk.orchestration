@@ -200,6 +200,10 @@ MissionStep <- R6::R6Class(
           }
         }
         if (!is.null(args[["repair_hint"]])) args$verify <- self$validate
+        if (isTRUE(args[["require_claims"]])) {
+          args$verify <- function(text) validate_step_claims(self$validate, text)
+        }
+        args$require_claims <- NULL
         if (!is.null(self$timeout_secs)) {
           args$timeout <- min(args[["timeout"]] %||% 60, self$timeout_secs)
         }
@@ -456,6 +460,7 @@ Mission <- R6::R6Class(
             requires_validation = !is.null(s$validate),
             requires_isolation = !is.null(s$isolated),
             requires_checkpoint = is.function(s$isolated[["checkpoint"]]),
+            requires_claims = isTRUE(s$isolated[["require_claims"]]),
             evidence_id = s$evidence_id,
             report_only = s$report_only,
             result       = s$result,
@@ -496,6 +501,9 @@ Mission <- R6::R6Class(
         if ((isTRUE(sd$requires_checkpoint) || isTRUE(sd$report_only)) &&
             !is.function(isolation[[sd$id]][["checkpoint"]])) {
           stop("Missing evidence checkpoint for step ", sd$id)
+        }
+        if (isTRUE(sd$requires_claims) && !isTRUE(isolation[[sd$id]][["require_claims"]])) {
+          stop("Missing claim verification for step ", sd$id)
         }
         if (isTRUE(sd$requires_isolation) && is.null(isolation[[sd$id]])) {
           stop("Missing isolation settings for checkpoint step ", sd$id)
@@ -822,6 +830,9 @@ Mission <- R6::R6Class(
             identical(digest::digest(evidence, algo = "sha256"), step$evidence_id)
         }, error = function(e) FALSE)
         if (!valid) return(FALSE)
+      }
+      if (isTRUE(step$isolated[["require_claims"]])) {
+        return(tryCatch(isTRUE(validate_step_claims(step$validate, value)), error = function(e) FALSE))
       }
       if (is.null(step$validate)) return(TRUE)
       tryCatch(isTRUE(step$validate(value)), error = function(e) FALSE)
@@ -1205,8 +1216,14 @@ create_mission <- function(goal,
 #' @param isolated Pass a list to use an Agent's `run_isolated()` with fresh
 #'   history and no inherited tools. Defaults to NULL for ordinary execution.
 #'   Allowed options are `allowed_tools`, `max_turns`, `max_tool_calls`,
-#'   `max_tokens`, `timeout`, `reserve_final_turn`, `recover`, `checkpoint`
-#'   and `repair_hint`. With a compatible aisdk, `recover` permits one
+#'   `max_tokens`, `timeout`, `reserve_final_turn`, `recover`, `checkpoint`,
+#'   `compact_report`, `require_claims` and `repair_hint`. When
+#'   `require_claims = TRUE`, return an aisdk `verify_claims()` verdict
+#'   directly from `validate`. Ordinary TRUE cannot substitute for a claim
+#'   check in the worker, on publication or on resume. Reattach the same
+#'   evidence rules on resume. Use `compact_report = TRUE` only with a
+#'   self-contained checkpoint. These options require a compatible aisdk.
+#'   With a compatible aisdk, `recover` permits one
 #'   safe model-request retry. A read-only `checkpoint()` returns NULL when
 #'   pending or stable checked evidence (up to 8192 characters) for this
 #'   exact step and its inputs. With feedback support in aisdk, it can also

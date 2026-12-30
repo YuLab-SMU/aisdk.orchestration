@@ -519,3 +519,53 @@ test_that("a pending diagnostic is never persisted as evidence on report-only re
   task$save(path)
   expect_false(grepl("host note", paste(capture.output(str(readRDS(path))), collapse = "")))
 })
+
+test_that("individual checks survive correction, publication and resume", {
+  skip_if_not("verify_claims" %in% getNamespaceExports("aisdk"))
+  verify <- getExportedValue("aisdk", "verify_claims")
+  bad <- "[gain] Gain 4.\n[limit] Training caused it."
+  good <- "[gain] Gain 4.\n[limit] Uncontrolled."
+  valid <- function(value) verify(value, c(gain = "Gain 4.", limit = "Uncontrolled."))
+  m <- MockModel$new(list(list(text = bad, finish_reason = "stop"),
+                          list(text = good, finish_reason = "stop")))
+  a <- aisdk::create_agent("review", "Review", model = m)
+  settings <- list(require_claims = TRUE, compact_report = TRUE,
+                   checkpoint = function() "Gain 4 in an uncontrolled comparison.",
+                   repair_hint = "Use the evidence.")
+  expect_error(create_step("x", "X", a, isolated = list(require_claims = TRUE)), "validate")
+  expect_error(create_step("x", "X", a, isolated = list(compact_report = TRUE)), "checkpoint")
+  expect_error(create_step("x", "X", a, isolated = list(require_claims = NA)), "require_claims")
+  build <- function(check, opts = settings)
+    make_mission(list(create_step("x", "X", a, validate = check, isolated = opts)))
+  task <- build(valid)
+  task$run()
+  expect_identical(task$status, "succeeded")
+  expect_identical(task$session$get_memory("step_x_result"), good)
+  expect_length(m$responses, 0L)
+  path <- withr::local_tempfile()
+  task$save(path)
+  expect_true(readRDS(path)$steps[[1]]$requires_claims)
+  weak <- settings
+  weak$require_claims <- FALSE
+  expect_error(build(valid, weak)$resume(path), "claim verification")
+  for (check in list(function(x) TRUE, function(x) verify(x, c(gain = "Gain 4.")))) {
+    other <- build(check)
+    other$resume(path)
+    expect_identical(other$status, "failed")
+    expect_null(other$session$get_memory("step_x_result"))
+  }
+  restored <- build(valid)
+  restored$resume(path)
+  expect_identical(restored$session$get_memory("step_x_result"), good)
+})
+
+test_that("a generic TRUE cannot publish a claim-required isolated step", {
+  skip_if_not("verify_claims" %in% getNamespaceExports("aisdk"))
+  m <- MockModel$new(list(list(text = "unchecked", finish_reason = "stop")))
+  a <- aisdk::create_agent("review", "Review", model = m)
+  task <- make_mission(list(create_step("x", "X", a, validate = function(x) TRUE,
+                                       isolated = list(require_claims = TRUE))))
+  task$run()
+  expect_identical(task$status, "failed")
+  expect_null(task$session$get_memory("step_x_result"))
+})

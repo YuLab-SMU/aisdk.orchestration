@@ -81,10 +81,24 @@ mission_needs_model <- function(mission) {
 
 # Never forward arbitrary run options or use a regular shared session as a
 # fallback. Recheck the live executor, including defaults assigned on resume.
+# Preserve typed feedback for the worker. A generic pass cannot silently
+# replace claim checks at the parent boundary or after resumption.
+validate_step_claims <- function(validate, value) {
+  verdict <- validate(value)
+  audit <- attr(verdict, "claim_audit", exact = TRUE)
+  if (!inherits(verdict, "aisdk_claim_verdict") || !is.data.frame(audit) ||
+      !nrow(audit) || length(audit$status) != nrow(audit) ||
+      (isTRUE(verdict) && !isTRUE(all(audit$status == "supported")))) {
+    stop("Expected a claim verdict from the step validator")
+  }
+  verdict
+}
+
 check_isolated_step <- function(options, executor, validate) {
   if (is.null(options)) return(invisible(NULL))
   allowed <- c("allowed_tools", "max_turns", "max_tool_calls", "max_tokens",
-               "timeout", "reserve_final_turn", "repair_hint", "checkpoint", "recover")
+               "timeout", "reserve_final_turn", "repair_hint", "checkpoint", "recover",
+               "compact_report", "require_claims")
   if (!is.list(options) || (length(options) &&
       (is.null(names(options)) || anyDuplicated(names(options)) ||
        !all(names(options) %in% allowed)))) {
@@ -102,13 +116,25 @@ check_isolated_step <- function(options, executor, validate) {
       !isTRUE(options[["recover"]]) && !isFALSE(options[["recover"]])) {
     stop("recover must be TRUE or FALSE")
   }
+  for (flag in c("compact_report", "require_claims")) {
+    if (flag %in% names(options) && !isTRUE(options[[flag]]) && !isFALSE(options[[flag]])) {
+      stop(flag, " must be TRUE or FALSE")
+    }
+  }
+  if (isTRUE(options[["compact_report"]]) && !is.function(options[["checkpoint"]])) {
+    stop("compact_report requires checkpoint")
+  }
+  strict <- isTRUE(options[["require_claims"]])
+  if (strict && (!is.function(validate) || !"verify_claims" %in% getNamespaceExports("aisdk"))) {
+    stop("require_claims requires validate and aisdk with verify_claims")
+  }
   if (!is.null(executor)) {
     if (!inherits(executor, "Agent") || !is.function(executor$run_isolated)) {
       stop("Isolated steps require an Agent with run_isolated()")
     }
     fields <- names(formals(executor$run_isolated))
-    if (!all(names(options) %in% fields) ||
-        (!is.null(options[["repair_hint"]]) && !"verify" %in% fields)) {
+    if (!all(setdiff(names(options), "require_claims") %in% fields) ||
+        ((strict || !is.null(options[["repair_hint"]])) && !"verify" %in% fields)) {
       stop("Installed aisdk lacks the requested isolated worker options")
     }
   }
