@@ -78,6 +78,33 @@ mission_needs_model <- function(mission) {
   }, TRUE))
 }
 
+# Never forward arbitrary run options or use a regular shared session as a
+# fallback. Recheck the live executor, including defaults assigned on resume.
+check_isolated_step <- function(options, executor, validate) {
+  if (is.null(options)) return(invisible(NULL))
+  allowed <- c("allowed_tools", "max_turns", "max_tool_calls", "max_tokens",
+               "timeout", "reserve_final_turn", "repair_hint")
+  if (!is.list(options) || (length(options) &&
+      (is.null(names(options)) || anyDuplicated(names(options)) ||
+       !all(names(options) %in% allowed)))) {
+    stop("Expected unique, named isolated worker options")
+  }
+  if (!is.null(options[["repair_hint"]]) &&
+      (!single_text(options[["repair_hint"]]) || !is.function(validate))) {
+    stop("repair_hint requires a non-empty instruction and validate")
+  }
+  if (!is.null(executor)) {
+    if (!inherits(executor, "Agent") || !is.function(executor$run_isolated)) {
+      stop("Isolated steps require an Agent with run_isolated()")
+    }
+    fields <- names(formals(executor$run_isolated))
+    if (!all(names(options) %in% fields) ||
+        (!is.null(options[["repair_hint"]]) && !"verify" %in% fields)) {
+      stop("Installed aisdk lacks the requested isolated worker options")
+    }
+  }
+}
+
 validate_mission_steps <- function(steps) {
   if (!length(steps)) stop("Mission has no steps. Provide steps or enable auto_plan.")
   for (s in steps) {
@@ -88,6 +115,7 @@ validate_mission_steps <- function(steps) {
         any(!nzchar(trimws(s$depends_on))) || anyDuplicated(s$depends_on))) {
       stop("Invalid dependencies for step ", s$id)
     }
+    check_isolated_step(s$isolated, s$executor, s$validate)
     n <- s$max_retries
     if (!is.numeric(n) || length(n) != 1L || !is.finite(n) || n < 0 || n != floor(n)) {
       stop("Invalid retry limit for step ", s$id)

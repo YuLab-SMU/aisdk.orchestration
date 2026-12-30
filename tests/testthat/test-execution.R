@@ -353,3 +353,77 @@ test_that("changed evidence invalidates downstream memory without replaying the 
   }
   expect_identical(state$n, 1L)
 })
+
+test_that("isolated steps correct candidates without replaying the whole step", {
+  skip_if_not("verify" %in% names(formals(aisdk::Agent$public_methods$run_isolated)))
+  state <- new.env(parent = emptyenv())
+  state$text <- character()
+  verify <- function(text) {
+    state$text <- c(state$text, text)
+    identical(text, "confirmed")
+  }
+  m <- MockModel$new(list(list(text = "old", finish_reason = "stop"),
+                          list(text = "confirmed", finish_reason = "stop")))
+  secret <- aisdk::tool("hidden", "Secret", aisdk::z_empty_object(), function() "secret")
+  a <- aisdk::create_agent("read", "Read", model = m, tools = list(secret))
+  upstream <- paste0(strrep("x", 5000), "last-record")
+  first <- create_step("first", "Collect", function(...) upstream)
+  next_step <- create_step("second", "Review", a, depends_on = "first",
+                           validate = verify,
+                           isolated = list(max_turns = 2L, repair_hint = "Recheck the source."))
+  mission <- make_mission(list(first, next_step))
+  mission$session$set_memory("other", "private")
+  mission$run()
+  expect_identical(mission$status, "succeeded")
+  expect_equal(next_step$retry_count, 0)
+  expect_identical(state$text, c("old", "confirmed", "confirmed"))
+  expect_identical(mission$session$get_memory("step_second_result"), "confirmed")
+  expect_length(m$last_params$tools, 0)
+  wire <- as.character(jsonlite::toJSON(m$last_params$messages, auto_unbox = TRUE))
+  expect_match(wire, "last-record")
+  expect_match(wire, "Recheck the source")
+  expect_false(grepl("private|hidden", wire))
+
+  path <- tempfile()
+  on.exit(unlink(path), add = TRUE)
+  mission$save(path)
+  saved <- readRDS(path)$steps[[2L]]
+  expect_true(saved$requires_isolation)
+  expect_null(saved$isolated)
+  unguarded <- make_mission(list(create_step("second", "Review", a, validate = verify)))
+  expect_error(unguarded$resume(path), "Missing isolation")
+  mission$resume(path)
+  expect_equal(mission$steps[[2L]]$isolated$max_turns, 2L)
+  expect_identical(tail(state$text, 1L), "confirmed")
+})
+
+test_that("isolated steps reject unknown options and incomplete dependencies", {
+  expect_error(create_step("x", "Read", identity, isolated = list()), "Agent")
+  expect_error(create_step("x", "Read", isolated = list(task = "override")), "named")
+  expect_error(create_step("x", "Read", isolated = list(repair_hint = "again")), "validate")
+  skip_if_not(is.function(aisdk::Agent$public_methods$run_isolated))
+  m <- MockModel$new()
+  a <- aisdk::create_agent("read", "Read", model = m)
+  step <- create_step("y", "Review", a, depends_on = "x", isolated = list())
+  session <- create_shared_session()
+  expect_error(step$run(session, m), "dependency")
+  session$set_memory("step_x_result", strrep("a", 8193L))
+  expect_error(step$run(session, m), "oversized")
+  expect_null(m$last_params)
+})
+
+test_that("a failed isolated correction blocks publication, retries and downstream work", {
+  skip_if_not("verify" %in% names(formals(aisdk::Agent$public_methods$run_isolated)))
+  m <- MockModel$new(rep(list(list(text = "unsupported", finish_reason = "stop")), 3L))
+  a <- aisdk::create_agent("read", "Read", model = m)
+  step <- create_step("x", "Review", a, validate = function(text) FALSE,
+                      isolated = list(max_turns = 3L, repair_hint = "Check again."))
+  next_step <- create_step("y", "Publish", function(...) stop("should not run"), depends_on = "x")
+  mission <- make_mission(list(step, next_step))
+  mission$run()
+  expect_identical(mission$status, "failed")
+  expect_identical(step$status, "failed")
+  expect_identical(next_step$status, "blocked")
+  expect_length(m$responses, 1L)
+  expect_null(mission$session$get_memory("step_x_result"))
+})

@@ -164,7 +164,7 @@ Only read trusted RDS files. Completed results are restored to
 session memory. Provide the runtime model and executors at construction.
 The checkpoint stores a model label, not the provider object. Treat
 step results, prompts and error records as potentially sensitive.
-Reattach required validators by step ID at construction. Restored
+Reattach required validators and isolated settings by step ID. Restored
 outputs must still pass their checks before publication. A stale
 output fails its step and blocks dependent results without replay.
 }

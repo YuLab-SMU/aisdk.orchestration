@@ -12,7 +12,8 @@ create_step(
   timeout_secs = NULL,
   parallel = FALSE,
   depends_on = NULL,
-  validate = NULL
+  validate = NULL,
+  isolated = NULL
 )
 }
 \arguments{
@@ -37,6 +38,17 @@ Use a read-only check of independent evidence. It runs in the mission
 process after execution and again when completed work is restored.
 Never execute generated code in a validator. Checkpoints record the
 requirement only. Supply the function again on resume.}
+
+\item{isolated}{Pass a list to use an Agent's \code{run_isolated()} with fresh
+history and no inherited tools. Defaults to NULL for ordinary execution.
+Allowed options are \code{allowed_tools}, \code{max_turns}, \code{max_tool_calls},
+\code{max_tokens}, \code{timeout}, \code{reserve_final_turn} and \code{repair_hint}.
+The last requires \code{validate} and an aisdk version supporting verification.
+It lets the worker correct one rejected answer within its original budget.
+Use only when further permitted actions are safe. The validator must be
+read-only and repeatable. It runs in the worker for correction and again
+in the mission process before publication. Declared dependency text must
+fit in 8192 characters per step. Reattach settings locally on resume.}
 }
 \value{
 A MissionStep object.

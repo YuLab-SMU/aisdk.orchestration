@@ -19,6 +19,8 @@ retry loop with error-history injection.
 
 \item{\code{validate}}{Optional trusted acceptance check on the result.}
 
+\item{\code{isolated}}{Optional local options for a bounded Agent step.}
+
 \item{\code{status}}{Current status: "pending"|"running"|"done"|"failed"|"retrying"|"blocked".}
 
 \item{\code{max_retries}}{Maximum retry attempts before escalation. Default 2.}
@@ -62,7 +64,8 @@ Initialize a MissionStep.
   timeout_secs = NULL,
   parallel = FALSE,
   depends_on = NULL,
-  validate = NULL
+  validate = NULL,
+  isolated = NULL
 )}\if{html}{\out{</div>}}
 }
 
@@ -84,6 +87,8 @@ Initialize a MissionStep.
 \item{\code{depends_on}}{Character vector of prerequisite step IDs. Default NULL.}
 
 \item{\code{validate}}{Optional function of the returned text. See \code{\link[=create_step]{create_step()}}.}
+
+\item{\code{isolated}}{Optional worker limits and tool allowlist. See \code{\link[=create_step]{create_step()}}.}
 }
 \if{html}{\out{</div>}}
 }
