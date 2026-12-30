@@ -1,5 +1,8 @@
 # aisdk.orchestration (development version)
 
+* `MissionStep$review_budget` records review timing and call counts even
+  when an isolated answer is withheld. Saved missions retain those
+  diagnostics without saving the review policy or granting more calls.
 * A mission can require a live delivery review in `isolated`. The parent
   reconfirms evidence before publishing or restoring a result. Interrupted
   steps can run a tool-free report pass with `resume(report_only = TRUE)`.

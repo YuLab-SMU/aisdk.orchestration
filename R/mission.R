@@ -100,6 +100,10 @@ MissionStep <- R6::R6Class(
     parallel = FALSE,
     #' @field depends_on Character vector of step IDs that must complete before this step.
     depends_on = NULL,
+    #' @field review_budget Last isolated review's model and review counts,
+    #'   protected report allowance and first draft and review positions, if
+    #'   available. Retained on a blocked run. These are diagnostics only.
+    review_budget = NULL,
     #' @field result The text result from the executor on success.
     result = NULL,
     #' @field error_history List of failure records, each containing
@@ -145,6 +149,7 @@ MissionStep <- R6::R6Class(
     #' @param context Optional error-injection context string.
     #' @return Character string result, or stops with an error.
     run = function(session, model, context = NULL) {
+      self$review_budget <- NULL
       executor <- self$executor
 
       if (is.null(executor)) {
@@ -214,7 +219,16 @@ MissionStep <- R6::R6Class(
         if (!is.null(self$timeout_secs)) {
           args$timeout <- min(args[["timeout"]] %||% 60, self$timeout_secs)
         }
-        worker_text(do.call(worker$run_isolated, c(list(task = task), args)))
+        response <- do.call(worker$run_isolated, c(list(task = task), args))
+        if (reviewed) {
+          state <- response$task_state
+          keys <- c("review_calls", "report_reserve", "draft_call", "first_review_call")
+          counts <- c(list(model_calls = state$budget$model_calls), state$details[keys])
+          self$review_budget <- Filter(function(n) {
+            is.numeric(n) && length(n) == 1L && is.finite(n) && n >= 0 && n == floor(n)
+          }, counts)
+        }
+        worker_text(response)
       } else if (inherits(executor, "Agent")) {
         res <- executor$run(
           task      = task,
@@ -469,6 +483,7 @@ Mission <- R6::R6Class(
             requires_checkpoint = is.function(s$isolated[["checkpoint"]]),
             requires_claims = isTRUE(s$isolated[["require_claims"]]),
             requires_review = !is.null(s$isolated[["review"]]),
+            review_budget = s$review_budget,
             evidence_id = s$evidence_id,
             report_only = s$report_only,
             result       = s$result,
@@ -548,6 +563,7 @@ Mission <- R6::R6Class(
           step$status       <- sd$status %||% "pending"
           step$retry_count  <- sd$retry_count %||% 0
           step$result       <- sd$result
+          step$review_budget <- sd$review_budget
           step$evidence_id  <- sd$evidence_id
           step$report_only  <- isTRUE(sd$report_only)
           step$error_history <- sd$error_history %||% list()
