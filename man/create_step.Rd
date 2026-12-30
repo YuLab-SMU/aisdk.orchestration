@@ -43,7 +43,15 @@ requirement only. Supply the function again on resume.}
 history and no inherited tools. Defaults to NULL for ordinary execution.
 Allowed options are \code{allowed_tools}, \code{max_turns}, \code{max_tool_calls},
 \code{max_tokens}, \code{timeout}, \code{reserve_final_turn}, \code{recover}, \code{checkpoint},
-\code{compact_report}, \code{require_claims} and \code{repair_hint}. When
+\code{compact_report}, \code{require_claims}, \code{repair_hint} and \code{review}. Use
+a fresh aisdk delivery review instead of other verification settings.
+An optional additional \code{validate} still runs at publication. Reviewed
+steps run in the parent process and never retry an entire worker
+automatically. Resume requires a reattached policy. Completed steps
+need current approval and the same evidence digest. Only the digest
+and requirement are saved for this check. For interrupted work,
+\code{report_only = TRUE} permits rechecking artifacts and generating a new
+conclusion with worker tools disabled. When
 \code{require_claims = TRUE}, return an aisdk \code{verify_claims()} verdict
 directly from \code{validate}. Ordinary TRUE cannot substitute for a claim
 check in the worker, on publication or on resume. Reattach the same

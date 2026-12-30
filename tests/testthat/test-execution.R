@@ -569,3 +569,63 @@ test_that("a generic TRUE cannot publish a claim-required isolated step", {
   expect_identical(task$status, "failed")
   expect_null(task$session$get_memory("step_x_result"))
 })
+
+test_that("reviewed missions keep policies local and reject stale approvals on resume", {
+  skip_if_not("delivery_review" %in% getNamespaceExports("aisdk"))
+  policy <- getExportedValue("aisdk", "delivery_review")
+  prose <- getExportedValue("aisdk", "verify_prose")
+  revision <- "private source version"
+  approve <- function(text) {
+    if (!identical(text, "Result.")) return(FALSE)
+    prose(text, function(spans) c(s1 = "supported", coverage = "supported"))
+  }
+  check <- policy(function(ask) revision, function(text, ask) approve(text), approve)
+  m <- MockModel$new(list(list(text = "Result.", finish_reason = "stop")))
+  a <- aisdk::create_agent("analyst", "Review", model = m)
+  opts <- list(review = check, max_turns = 3L)
+  build <- function(options = opts) {
+    make_mission(list(create_step("x", "X", a, isolated = options, parallel = TRUE),
+                      create_step("y", "Y", function(...) "Observed", parallel = TRUE)))
+  }
+  expect_error(build(list(review = FALSE)), "delivery review")
+  expect_error(build(c(opts, list(require_claims = FALSE))), "Competing")
+  job <- build()
+  job$run()
+  expect_identical(job$status, "succeeded")
+  path <- withr::local_tempfile()
+  job$save(path)
+  state <- readRDS(path)
+  expect_true(state$steps[[1]]$requires_review)
+  expect_false(grepl("private source", paste(capture.output(str(state)), collapse = "")))
+  expect_error(build(list())$resume(path), "Missing delivery review")
+  restored <- build()
+  restored$resume(path)
+  expect_identical(restored$session$get_memory("step_x_result"), "Result.")
+  revision <- "new revision"
+  restored$resume(path)
+  expect_identical(restored$status, "failed")
+  expect_null(restored$session$get_memory("step_x_result"))
+  expect_length(m$responses, 0L)
+})
+
+test_that("interrupted reviews can recheck existing work with tools disabled", {
+  skip_if_not("delivery_review" %in% getNamespaceExports("aisdk"))
+  policy <- getExportedValue("aisdk", "delivery_review")
+  prose <- getExportedValue("aisdk", "verify_prose")
+  approve <- function(text) prose(text, function(x) c(s1 = "supported", coverage = "supported"))
+  check <- policy(function(ask) "current result", function(text, ask) approve(text), approve)
+  m <- MockModel$new(list(list(text = "Report.", finish_reason = "stop")))
+  a <- aisdk::create_agent("analyst", "Report", model = m)
+  build <- function() make_mission(list(create_step("x", "X", a,
+    isolated = list(review = check, allowed_tools = "not-available", max_turns = 3L))))
+  path <- withr::local_tempfile()
+  job <- build()
+  job$steps[[1L]]$status <- "running"
+  job$save(path)
+  job <- build()
+  job$resume(path, report_only = TRUE)
+  expect_true(job$steps[[1L]]$report_only)
+  job$run()
+  expect_length(m$last_params$tools, 0L)
+  expect_identical(job$status, "succeeded")
+})

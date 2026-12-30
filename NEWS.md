@@ -1,5 +1,8 @@
 # aisdk.orchestration (development version)
 
+* A mission can require a live delivery review in `isolated`. The parent
+  reconfirms evidence before publishing or restoring a result. Interrupted
+  steps can run a tool-free report pass with `resume(report_only = TRUE)`.
 * On macOS, after `run_async()` launches a background worker, synchronous
   batches and step groups in the calling R process use one core to avoid
   unreaped child processes. Background missions still run concurrently.

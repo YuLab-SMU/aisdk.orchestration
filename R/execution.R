@@ -98,11 +98,20 @@ check_isolated_step <- function(options, executor, validate) {
   if (is.null(options)) return(invisible(NULL))
   allowed <- c("allowed_tools", "max_turns", "max_tool_calls", "max_tokens",
                "timeout", "reserve_final_turn", "repair_hint", "checkpoint", "recover",
-               "compact_report", "require_claims")
+               "compact_report", "require_claims", "review")
   if (!is.list(options) || (length(options) &&
       (is.null(names(options)) || anyDuplicated(names(options)) ||
        !all(names(options) %in% allowed)))) {
     stop("Expected unique, named isolated worker options")
+  }
+  if (!is.null(options[["review"]])) {
+    if (!inherits(options[["review"]], "aisdk_delivery_review") ||
+        !"delivery_review" %in% getNamespaceExports("aisdk")) {
+      stop("review requires an aisdk delivery review")
+    }
+    if (any(c("repair_hint", "checkpoint", "compact_report", "require_claims") %in% names(options))) {
+      stop("Competing delivery settings for reviewed step")
+    }
   }
   if (!is.null(options[["repair_hint"]]) &&
       (!single_text(options[["repair_hint"]]) || !is.function(validate))) {
@@ -207,7 +216,7 @@ mission_attempt <- function(step, session, model) {
     # Only a retryable worker state or a plain function's error may be retried.
     # A timeout or a lost worker gives no evidence that its effects are safe to repeat.
     retry <- if (inherits(e, "mission_worker_stopped")) isTRUE(e$retryable) else is.function(step$executor)
-    list(error = msg, retryable = !late && retry)
+    list(error = msg, retryable = !late && retry && is.null(step$isolated[["review"]]))
   })
 }
 

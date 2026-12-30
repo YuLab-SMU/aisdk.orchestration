@@ -151,7 +151,8 @@ MissionStep <- R6::R6Class(
         stop(sprintf("MissionStep '%s' has no executor.", self$id))
       }
 
-      if (self$report_only && !is.function(self$isolated[["checkpoint"]])) {
+      if (self$report_only && !is.function(self$isolated[["checkpoint"]]) &&
+          is.null(self$isolated[["review"]])) {
         stop("Report-only recovery requires a checkpoint")
       }
       if (!is.null(self$isolated)) {
@@ -188,15 +189,21 @@ MissionStep <- R6::R6Class(
           args$allowed_tools <- character()
           args$max_tool_calls <- 0L
         }
-        read <- args[["checkpoint"]]
+        reviewed <- !is.null(args[["review"]])
+        read <- if (reviewed) args$review$checkpoint else args[["checkpoint"]]
         if (is.function(read)) {
-          args$verify <- self$validate
-          args$checkpoint <- function() {
-            evidence <- read()
+          snapshot <- function(ask = NULL) {
+            evidence <- if (reviewed) read(ask) else read()
             if (single_text(evidence) && nchar(evidence) <= 8192L) {
               self$evidence_id <- digest::digest(evidence, algo = "sha256")
             }
             evidence
+          }
+          if (reviewed) {
+            args$review$checkpoint <- snapshot
+          } else {
+            args$verify <- self$validate
+            args$checkpoint <- snapshot
           }
         }
         if (!is.null(args[["repair_hint"]])) args$verify <- self$validate
@@ -461,6 +468,7 @@ Mission <- R6::R6Class(
             requires_isolation = !is.null(s$isolated),
             requires_checkpoint = is.function(s$isolated[["checkpoint"]]),
             requires_claims = isTRUE(s$isolated[["require_claims"]]),
+            requires_review = !is.null(s$isolated[["review"]]),
             evidence_id = s$evidence_id,
             report_only = s$report_only,
             result       = s$result,
@@ -498,7 +506,11 @@ Mission <- R6::R6Class(
       validators <- stats::setNames(lapply(self$steps, function(s) s$validate), ids)
       isolation <- stats::setNames(lapply(self$steps, function(s) s$isolated), ids)
       for (sd in state$steps) {
-        if ((isTRUE(sd$requires_checkpoint) || isTRUE(sd$report_only)) &&
+        if (isTRUE(sd$requires_review) &&
+            !inherits(isolation[[sd$id]][["review"]], "aisdk_delivery_review")) {
+          stop("Missing delivery review for step ", sd$id)
+        }
+        if ((isTRUE(sd$requires_checkpoint) || (isTRUE(sd$report_only) && !isTRUE(sd$requires_review))) &&
             !is.function(isolation[[sd$id]][["checkpoint"]])) {
           stop("Missing evidence checkpoint for step ", sd$id)
         }
@@ -540,7 +552,7 @@ Mission <- R6::R6Class(
           step$report_only  <- isTRUE(sd$report_only)
           step$error_history <- sd$error_history %||% list()
           if (step$status != "done") {
-            if (report_only && isTRUE(sd$requires_checkpoint) &&
+            if (report_only && (isTRUE(sd$requires_checkpoint) || isTRUE(sd$requires_review)) &&
                 step$status %in% c("failed", "blocked", "running", "retrying")) {
               step$status <- "pending"
               step$report_only <- TRUE
@@ -822,6 +834,16 @@ Mission <- R6::R6Class(
     },
 
     accepts = function(step, value) {
+      policy <- step$isolated[["review"]]
+      if (!is.null(policy)) {
+        valid <- tryCatch({
+          evidence <- policy$checkpoint(NULL)
+          single_text(evidence) && nchar(evidence) <= 8192L &&
+            identical(digest::digest(evidence, algo = "sha256"), step$evidence_id) &&
+            isTRUE(validate_step_claims(policy$confirm, value))
+        }, error = function(e) FALSE)
+        if (!valid) return(FALSE)
+      }
       read <- step$isolated[["checkpoint"]]
       if (is.function(read)) {
         valid <- tryCatch({
@@ -879,8 +901,11 @@ Mission <- R6::R6Class(
           s$status %in% c("pending", "retrying") && all(s$depends_on %in% done)
         }, steps)
         if (!length(ready)) break
-        parallel_steps <- Filter(function(s) isTRUE(s$parallel), ready)
-        serial_steps <- Filter(function(s) !isTRUE(s$parallel), ready)
+        # A live approval belongs to the parent process. A fork cannot
+        # return this state and it must never be serialized.
+        can_fork <- function(s) isTRUE(s$parallel) && is.null(s$isolated[["review"]])
+        parallel_steps <- Filter(can_fork, ready)
+        serial_steps <- Filter(Negate(can_fork), ready)
         if (length(parallel_steps)) private$execute_group(parallel_steps, model)
         if (length(serial_steps)) private$execute_step_with_retry(serial_steps[[1L]], model)
       }
@@ -1217,7 +1242,15 @@ create_mission <- function(goal,
 #'   history and no inherited tools. Defaults to NULL for ordinary execution.
 #'   Allowed options are `allowed_tools`, `max_turns`, `max_tool_calls`,
 #'   `max_tokens`, `timeout`, `reserve_final_turn`, `recover`, `checkpoint`,
-#'   `compact_report`, `require_claims` and `repair_hint`. When
+#'   `compact_report`, `require_claims`, `repair_hint` and `review`. Use
+#'   a fresh aisdk delivery review instead of other verification settings.
+#'   An optional additional `validate` still runs at publication. Reviewed
+#'   steps run in the parent process and never retry an entire worker
+#'   automatically. Resume requires a reattached policy. Completed steps
+#'   need current approval and the same evidence digest. Only the digest
+#'   and requirement are saved for this check. For interrupted work,
+#'   `report_only = TRUE` permits rechecking artifacts and generating a new
+#'   conclusion with worker tools disabled. When
 #'   `require_claims = TRUE`, return an aisdk `verify_claims()` verdict
 #'   directly from `validate`. Ordinary TRUE cannot substitute for a claim
 #'   check in the worker, on publication or on resume. Reattach the same
