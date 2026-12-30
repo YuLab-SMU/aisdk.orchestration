@@ -427,3 +427,76 @@ test_that("a failed isolated correction blocks publication, retries and downstre
   expect_length(m$responses, 1L)
   expect_null(mission$session$get_memory("step_x_result"))
 })
+
+test_that("report-only resumption never restarts tool work or persists evidence", {
+  skip_if_not("checkpoint" %in% names(formals(aisdk::Agent$public_methods$run_isolated)))
+  state <- new.env(parent = emptyenv())
+  state$n <- 0L
+  state$evidence <- "private saved facts"
+  tool <- aisdk::tool("save", "Save", aisdk::z_empty_object(), function() {
+    state$n <- state$n + 1L
+    "done"
+  }, meta = list(delegatable = TRUE))
+  m <- MockModel$new(list(list(text = "verified", finish_reason = "stop")))
+  a <- aisdk::create_agent("read", "Read", model = m, tools = list(tool))
+  options <- list(checkpoint = function() state$evidence, allowed_tools = "save", recover = TRUE)
+  valid <- function(value) identical(value, "verified")
+  step <- create_step("work", "Work", a, validate = valid, isolated = options)
+  task <- make_mission(list(step))
+  step$status <- "running"
+  path <- withr::local_tempfile()
+  task$save(path)
+  expect_error(task$resume(path, report_only = TRUE, retry_failed = TRUE), "either")
+  empty <- make_mission(list(create_step("work", "Work", a, validate = valid, isolated = list())))
+  expect_error(empty$resume(path), "checkpoint")
+  task$resume(path, report_only = TRUE)
+  task$run()
+  expect_identical(task$status, "succeeded")
+  expect_length(m$last_params$tools, 0L)
+  expect_identical(state$n, 0L)
+  task$save(path)
+  saved <- readRDS(path)$steps[[1]]
+  expect_true(saved$report_only)
+  expect_true(saved$requires_checkpoint)
+  expect_true(nchar(saved$evidence_id) == 64L)
+  expect_false(grepl("private saved facts", paste(capture.output(str(saved)), collapse = "")))
+  task$resume(path)
+  expect_identical(task$session$get_memory("step_work_result"), "verified")
+  state$evidence <- "changed"
+  task$resume(path)
+  expect_identical(task$status, "failed")
+  expect_null(task$session$get_memory("step_work_result"))
+  expect_identical(state$n, 0L)
+})
+
+test_that("failed report recovery with no evidence cannot do new work", {
+  skip_if_not("checkpoint" %in% names(formals(aisdk::Agent$public_methods$run_isolated)))
+  expect_error(create_step("work", "Work", isolated = list(checkpoint = identity)), "validate")
+  expect_error(create_step("work", "Work", isolated = list(recover = NA)), "recover")
+  model <- MockModel$new(list(list(text = "never", finish_reason = "stop")))
+  a <- aisdk::create_agent("read", "Read", model = model)
+  x <- create_step("a", "A", a, isolated = list(checkpoint = function() NULL),
+                   validate = function(value) TRUE)
+  x$status <- "failed"
+  task <- make_mission(list(x))
+  path <- withr::local_tempfile()
+  task$save(path)
+  task$resume(path, report_only = TRUE)
+  task$run()
+  expect_identical(task$status, "failed")
+  expect_null(model$last_params)
+  expect_equal(task$steps[[1L]]$retry_count, 0)
+})
+
+test_that("isolated inference recovery cannot multiply mission retry budgets", {
+  skip_if_not("recover" %in% names(formals(aisdk::Agent$public_methods$run_isolated)))
+  model <- MockModel$new(list(function(p) stop("timeout"), function(p) stop("timeout"),
+                              list(text = "unreachable", finish_reason = "stop")))
+  a <- aisdk::create_agent("read", "Read", model = model)
+  x <- create_step("a", "A", a, isolated = list(recover = TRUE), max_retries = 3)
+  task <- make_mission(list(x))
+  suppressMessages(task$run())
+  expect_identical(task$status, "failed")
+  expect_length(model$responses, 1L)
+  expect_equal(x$retry_count, 0L)
+})

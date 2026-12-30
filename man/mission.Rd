@@ -146,7 +146,7 @@ Save mission state to a file for later resumption.
 \subsection{Method \code{resume()}}{
 Resume a Mission from a saved checkpoint.
 \subsection{Usage}{
-\if{html}{\out{<div class="r">}}\preformatted{Mission$resume(path, retry_failed = FALSE)}\if{html}{\out{</div>}}
+\if{html}{\out{<div class="r">}}\preformatted{Mission$resume(path, retry_failed = FALSE, report_only = FALSE)}\if{html}{\out{</div>}}
 }
 
 \subsection{Arguments}{
@@ -156,6 +156,11 @@ Resume a Mission from a saved checkpoint.
 
 \item{\code{retry_failed}}{Explicitly allow replay of failed, blocked or
 interrupted steps after reviewing any side effects. Default FALSE.}
+
+\item{\code{report_only}}{Reopen stopped checkpoint-backed steps with no
+worker tools. Bind a trusted reader and validator locally. Missing
+evidence blocks the attempt. Mutually exclusive with \code{retry_failed}.
+Unstarted steps retain their own configured permissions.}
 }
 \if{html}{\out{</div>}}
 }

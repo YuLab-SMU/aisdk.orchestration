@@ -83,6 +83,10 @@ MissionStep <- R6::R6Class(
     validate = NULL,
     #' @field isolated Optional local options for a bounded Agent step.
     isolated = NULL,
+    #' @field evidence_id Digest of the checked evidence used for this answer.
+    evidence_id = NULL,
+    #' @field report_only Require prior evidence and disable tools on recovery.
+    report_only = FALSE,
     #' @field status Current status: "pending"|"running"|"done"|"failed"|"retrying"|"blocked".
     status = "pending",
     #' @field max_retries Maximum retry attempts before escalation. Default 2.
@@ -147,6 +151,9 @@ MissionStep <- R6::R6Class(
         stop(sprintf("MissionStep '%s' has no executor.", self$id))
       }
 
+      if (self$report_only && !is.function(self$isolated[["checkpoint"]])) {
+        stop("Report-only recovery requires a checkpoint")
+      }
       if (!is.null(self$isolated)) {
         check_isolated_step(self$isolated, executor, self$validate)
       }
@@ -177,6 +184,21 @@ MissionStep <- R6::R6Class(
         worker <- executor$clone(deep = FALSE)
         worker$model <- worker_model(executor$model %||% model)
         args <- self$isolated
+        if (self$report_only) {
+          args$allowed_tools <- character()
+          args$max_tool_calls <- 0L
+        }
+        read <- args[["checkpoint"]]
+        if (is.function(read)) {
+          args$verify <- self$validate
+          args$checkpoint <- function() {
+            evidence <- read()
+            if (!is.null(evidence)) {
+              self$evidence_id <- digest::digest(evidence, algo = "sha256")
+            }
+            evidence
+          }
+        }
         if (!is.null(args[["repair_hint"]])) args$verify <- self$validate
         if (!is.null(self$timeout_secs)) {
           args$timeout <- min(args[["timeout"]] %||% 60, self$timeout_secs)
@@ -433,6 +455,9 @@ Mission <- R6::R6Class(
             depends_on   = s$depends_on,
             requires_validation = !is.null(s$validate),
             requires_isolation = !is.null(s$isolated),
+            requires_checkpoint = is.function(s$isolated[["checkpoint"]]),
+            evidence_id = s$evidence_id,
+            report_only = s$report_only,
             result       = s$result,
             error_history = s$error_history
           )
@@ -446,6 +471,10 @@ Mission <- R6::R6Class(
     #' @param path File path to a previously saved mission state (.rds).
     #' @param retry_failed Explicitly allow replay of failed, blocked or
     #'   interrupted steps after reviewing any side effects. Default FALSE.
+    #' @param report_only Reopen stopped checkpoint-backed steps with no
+    #'   worker tools. Bind a trusted reader and validator locally. Missing
+    #'   evidence blocks the attempt. Mutually exclusive with `retry_failed`.
+    #'   Unstarted steps retain their own configured permissions.
     #' @details Only read trusted RDS files. Completed results are restored to
     #'   session memory. Provide the runtime model and executors at construction.
     #'   The checkpoint stores a model label, not the provider object. Treat
@@ -453,13 +482,21 @@ Mission <- R6::R6Class(
     #'   Reattach required validators and isolated settings by step ID. Restored
     #'   outputs must still pass their checks before publication. A stale
     #'   output fails its step and blocks dependent results without replay.
-    resume = function(path, retry_failed = FALSE) {
+    resume = function(path, retry_failed = FALSE, report_only = FALSE) {
+      if ((!isTRUE(report_only) && !isFALSE(report_only)) ||
+          (isTRUE(report_only) && isTRUE(retry_failed))) {
+        stop("Choose either report_only or retry_failed")
+      }
       state <- readRDS(path)
       ids <- vapply(self$steps, function(s) s$id, "")
       executors <- stats::setNames(lapply(self$steps, function(s) s$executor), ids)
       validators <- stats::setNames(lapply(self$steps, function(s) s$validate), ids)
       isolation <- stats::setNames(lapply(self$steps, function(s) s$isolated), ids)
       for (sd in state$steps) {
+        if ((isTRUE(sd$requires_checkpoint) || isTRUE(sd$report_only)) &&
+            !is.function(isolation[[sd$id]][["checkpoint"]])) {
+          stop("Missing evidence checkpoint for step ", sd$id)
+        }
         if (isTRUE(sd$requires_isolation) && is.null(isolation[[sd$id]])) {
           stop("Missing isolation settings for checkpoint step ", sd$id)
         }
@@ -491,9 +528,15 @@ Mission <- R6::R6Class(
           step$status       <- sd$status %||% "pending"
           step$retry_count  <- sd$retry_count %||% 0
           step$result       <- sd$result
+          step$evidence_id  <- sd$evidence_id
+          step$report_only  <- isTRUE(sd$report_only)
           step$error_history <- sd$error_history %||% list()
           if (step$status != "done") {
-            if (isTRUE(retry_failed)) {
+            if (report_only && isTRUE(sd$requires_checkpoint) &&
+                step$status %in% c("failed", "blocked", "running", "retrying")) {
+              step$status <- "pending"
+              step$report_only <- TRUE
+            } else if (isTRUE(retry_failed)) {
               step$status <- "pending"
             } else if (step$status == "running") {
               step$status <- "blocked"
@@ -771,6 +814,15 @@ Mission <- R6::R6Class(
     },
 
     accepts = function(step, value) {
+      read <- step$isolated[["checkpoint"]]
+      if (is.function(read)) {
+        valid <- tryCatch({
+          evidence <- read()
+          single_text(evidence) && nchar(evidence) <= 8192L &&
+            identical(digest::digest(evidence, algo = "sha256"), step$evidence_id)
+        }, error = function(e) FALSE)
+        if (!valid) return(FALSE)
+      }
       if (is.null(step$validate)) return(TRUE)
       tryCatch(isTRUE(step$validate(value)), error = function(e) FALSE)
     },
@@ -864,6 +916,7 @@ Mission <- R6::R6Class(
           if (!is.list(res) || (is.null(res$result) && is.null(res$error))) {
             res <- list(error = "Worker returned no result", retryable = FALSE)
           }
+          if (is.null(res$error)) step$evidence_id <- res$evidence_id
           if (is.null(res$error) && !private$accepts(step, res$result)) {
             res <- list(error = "Step validation failed", retryable = FALSE)
             private$log_event("step_validation_failed", c(info, list(restored = FALSE)))
@@ -1152,8 +1205,14 @@ create_mission <- function(goal,
 #' @param isolated Pass a list to use an Agent's `run_isolated()` with fresh
 #'   history and no inherited tools. Defaults to NULL for ordinary execution.
 #'   Allowed options are `allowed_tools`, `max_turns`, `max_tool_calls`,
-#'   `max_tokens`, `timeout`, `reserve_final_turn` and `repair_hint`.
-#'   The last requires `validate` and an aisdk version supporting verification.
+#'   `max_tokens`, `timeout`, `reserve_final_turn`, `recover`, `checkpoint`
+#'   and `repair_hint`. With a compatible aisdk, `recover` permits one
+#'   safe model-request retry. A read-only `checkpoint()` returns NULL when
+#'   pending or stable checked evidence (up to 8192 characters) for this
+#'   exact step and its inputs. It requires `validate`. The worker reports
+#'   without tools once ready. The parent checks the evidence digest before
+#'   publication and on restore. Only the digest is saved for this check.
+#'   `repair_hint` requires `validate` and support for verification.
 #'   It lets the worker correct one rejected answer within its original budget.
 #'   Use only when further permitted actions are safe. The validator must be
 #'   read-only and repeatable. It runs in the worker for correction and again

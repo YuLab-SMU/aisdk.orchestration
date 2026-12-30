@@ -36,6 +36,7 @@ worker_text <- function(result) {
   state <- result$task_state %||% result$run_state
   if (!is.null(state) && !identical(state$status, "completed")) {
     retry <- isTRUE(state$details$retryable) &&
+      !isTRUE(state$details$request_retried) && !isTRUE(state$details$checkpoint_used) &&
       identical(state$status, "blocked") && isTRUE(state$budget$tool_calls_started == 0)
     rlang::abort(paste("Worker stopped:", state$status, state$details$stop_reason %||% ""),
                  class = "mission_worker_stopped", retryable = retry)
@@ -83,7 +84,7 @@ mission_needs_model <- function(mission) {
 check_isolated_step <- function(options, executor, validate) {
   if (is.null(options)) return(invisible(NULL))
   allowed <- c("allowed_tools", "max_turns", "max_tool_calls", "max_tokens",
-               "timeout", "reserve_final_turn", "repair_hint")
+               "timeout", "reserve_final_turn", "repair_hint", "checkpoint", "recover")
   if (!is.list(options) || (length(options) &&
       (is.null(names(options)) || anyDuplicated(names(options)) ||
        !all(names(options) %in% allowed)))) {
@@ -92,6 +93,14 @@ check_isolated_step <- function(options, executor, validate) {
   if (!is.null(options[["repair_hint"]]) &&
       (!single_text(options[["repair_hint"]]) || !is.function(validate))) {
     stop("repair_hint requires a non-empty instruction and validate")
+  }
+  if (!is.null(options[["checkpoint"]]) &&
+      (!is.function(options[["checkpoint"]]) || !is.function(validate))) {
+    stop("checkpoint requires a function and validate")
+  }
+  if (!is.null(options[["recover"]]) &&
+      !isTRUE(options[["recover"]]) && !isFALSE(options[["recover"]])) {
+    stop("recover must be TRUE or FALSE")
   }
   if (!is.null(executor)) {
     if (!inherits(executor, "Agent") || !is.function(executor$run_isolated)) {
@@ -163,7 +172,7 @@ mission_attempt <- function(step, session, model) {
     if (!is.null(timeout) && proc.time()[["elapsed"]] - started >= timeout) {
       stop("Step timeout after ", timeout, "s")
     }
-    list(result = value)
+    list(result = value, evidence_id = step$evidence_id)
   }, error = function(e) {
     msg <- conditionMessage(e)
     late <- !is.null(timeout) && (proc.time()[["elapsed"]] - started >= timeout ||

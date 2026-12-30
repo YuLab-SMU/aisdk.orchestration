@@ -21,6 +21,10 @@ retry loop with error-history injection.
 
 \item{\code{isolated}}{Optional local options for a bounded Agent step.}
 
+\item{\code{evidence_id}}{Digest of the checked evidence used for this answer.}
+
+\item{\code{report_only}}{Require prior evidence and disable tools on recovery.}
+
 \item{\code{status}}{Current status: "pending"|"running"|"done"|"failed"|"retrying"|"blocked".}
 
 \item{\code{max_retries}}{Maximum retry attempts before escalation. Default 2.}

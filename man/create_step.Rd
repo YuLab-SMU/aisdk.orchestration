@@ -42,8 +42,14 @@ requirement only. Supply the function again on resume.}
 \item{isolated}{Pass a list to use an Agent's \code{run_isolated()} with fresh
 history and no inherited tools. Defaults to NULL for ordinary execution.
 Allowed options are \code{allowed_tools}, \code{max_turns}, \code{max_tool_calls},
-\code{max_tokens}, \code{timeout}, \code{reserve_final_turn} and \code{repair_hint}.
-The last requires \code{validate} and an aisdk version supporting verification.
+\code{max_tokens}, \code{timeout}, \code{reserve_final_turn}, \code{recover}, \code{checkpoint}
+and \code{repair_hint}. With a compatible aisdk, \code{recover} permits one
+safe model-request retry. A read-only \code{checkpoint()} returns NULL when
+pending or stable checked evidence (up to 8192 characters) for this
+exact step and its inputs. It requires \code{validate}. The worker reports
+without tools once ready. The parent checks the evidence digest before
+publication and on restore. Only the digest is saved for this check.
+\code{repair_hint} requires \code{validate} and support for verification.
 It lets the worker correct one rejected answer within its original budget.
 Use only when further permitted actions are safe. The validator must be
 read-only and repeatable. It runs in the worker for correction and again
