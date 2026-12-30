@@ -500,3 +500,22 @@ test_that("isolated inference recovery cannot multiply mission retry budgets", {
   expect_length(model$responses, 1L)
   expect_equal(x$retry_count, 0L)
 })
+
+test_that("a pending diagnostic is never persisted as evidence on report-only recovery", {
+  skip_if_not("checkpoint" %in% names(formals(aisdk::Agent$public_methods$run_isolated)))
+  model <- MockModel$new(list(list(text = "unreachable", finish_reason = "stop")))
+  a <- aisdk::create_agent("read", "Read", model = model)
+  step <- create_step("work", "Work", a, validate = function(value) TRUE,
+                      isolated = list(checkpoint = function() list(feedback = "host note")))
+  step$status <- "running"
+  task <- make_mission(list(step))
+  path <- withr::local_tempfile()
+  task$save(path)
+  task$resume(path, report_only = TRUE)
+  task$run()
+  expect_identical(task$status, "failed")
+  expect_null(model$last_params)
+  expect_null(task$steps[[1L]]$evidence_id)
+  task$save(path)
+  expect_false(grepl("host note", paste(capture.output(str(readRDS(path))), collapse = "")))
+})

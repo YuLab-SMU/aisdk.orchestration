@@ -46,7 +46,10 @@ Allowed options are \code{allowed_tools}, \code{max_turns}, \code{max_tool_calls
 and \code{repair_hint}. With a compatible aisdk, \code{recover} permits one
 safe model-request retry. A read-only \code{checkpoint()} returns NULL when
 pending or stable checked evidence (up to 8192 characters) for this
-exact step and its inputs. It requires \code{validate}. The worker reports
+exact step and its inputs. With feedback support in aisdk, it can also
+return \code{list(feedback = "Check labels")} to request a revision while
+pending. Use trusted text of up to 1024 characters. Pending checks
+cannot authorize a restored result. It requires \code{validate}. The worker reports
 without tools once ready. The parent checks the evidence digest before
 publication and on restore. Only the digest is saved for this check.
 \code{repair_hint} requires \code{validate} and support for verification.

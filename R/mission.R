@@ -193,7 +193,7 @@ MissionStep <- R6::R6Class(
           args$verify <- self$validate
           args$checkpoint <- function() {
             evidence <- read()
-            if (!is.null(evidence)) {
+            if (single_text(evidence) && nchar(evidence) <= 8192L) {
               self$evidence_id <- digest::digest(evidence, algo = "sha256")
             }
             evidence
@@ -1209,7 +1209,10 @@ create_mission <- function(goal,
 #'   and `repair_hint`. With a compatible aisdk, `recover` permits one
 #'   safe model-request retry. A read-only `checkpoint()` returns NULL when
 #'   pending or stable checked evidence (up to 8192 characters) for this
-#'   exact step and its inputs. It requires `validate`. The worker reports
+#'   exact step and its inputs. With feedback support in aisdk, it can also
+#'   return `list(feedback = "Check labels")` to request a revision while
+#'   pending. Use trusted text of up to 1024 characters. Pending checks
+#'   cannot authorize a restored result. It requires `validate`. The worker reports
 #'   without tools once ready. The parent checks the evidence digest before
 #'   publication and on restore. Only the digest is saved for this check.
 #'   `repair_hint` requires `validate` and support for verification.
