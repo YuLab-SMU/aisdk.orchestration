@@ -39,8 +39,9 @@ results fail without automatic retry. NULL disables this limit.}
 \item{\code{depends_on}}{Character vector of step IDs that must complete before this step.}
 
 \item{\code{review_budget}}{Last isolated review's model and review counts,
-protected report allowance and first draft and review positions, if
-available. Retained on a blocked run. These are diagnostics only.}
+protected report allowance and request positions, if available.
+Positions are relative to this attempt. Report-only recovery
+counts \code{prior_calls} against the original \code{model_limit}.}
 
 \item{\code{result}}{The text result from the executor on success.}
 

@@ -101,8 +101,9 @@ MissionStep <- R6::R6Class(
     #' @field depends_on Character vector of step IDs that must complete before this step.
     depends_on = NULL,
     #' @field review_budget Last isolated review's model and review counts,
-    #'   protected report allowance and first draft and review positions, if
-    #'   available. Retained on a blocked run. These are diagnostics only.
+    #'   protected report allowance and request positions, if available.
+    #'   Positions are relative to this attempt. Report-only recovery
+    #'   counts `prior_calls` against the original `model_limit`.
     review_budget = NULL,
     #' @field result The text result from the executor on success.
     result = NULL,
@@ -149,7 +150,7 @@ MissionStep <- R6::R6Class(
     #' @param context Optional error-injection context string.
     #' @return Character string result, or stops with an error.
     run = function(session, model, context = NULL) {
-      self$review_budget <- NULL
+      if (!self$report_only) self$review_budget <- NULL
       executor <- self$executor
 
       if (is.null(executor)) {
@@ -195,12 +196,32 @@ MissionStep <- R6::R6Class(
           args$max_tool_calls <- 0L
         }
         reviewed <- !is.null(args[["review"]])
+        prior <- 0
+        if (reviewed) {
+          cap <- args[["max_turns"]] %||% formals(worker$run_isolated)$max_turns
+          if (self$report_only && !is.null(self$review_budget)) {
+            last <- self$review_budget
+            old_cap <- last[["model_limit"]] %||% cap
+            used <- last[["prior_calls"]] %||% 0
+            if (!all(vapply(list(cap, old_cap, used, last[["model_calls"]]), function(n) {
+              is.numeric(n) && length(n) == 1L && is.finite(n) && n >= 0 &&
+                n <= .Machine$integer.max && n == floor(n)
+            }, TRUE))) stop("Invalid saved review budget")
+            prior <- as.double(used) + last[["model_calls"]]
+            cap <- min(cap, old_cap)
+            if (prior >= cap) stop("No remaining model calls for report recovery")
+            args$max_turns <- cap - prior
+          }
+        }
         read <- if (reviewed) args$review$checkpoint else args[["checkpoint"]]
         if (is.function(read)) {
+          expected <- if (self$report_only) self$evidence_id
           snapshot <- function(ask = NULL) {
             evidence <- if (reviewed) read(ask) else read()
             if (single_text(evidence) && nchar(evidence) <= 8192L) {
-              self$evidence_id <- digest::digest(evidence, algo = "sha256")
+              current <- digest::digest(evidence, algo = "sha256")
+              if (!is.null(expected) && !identical(current, expected)) stop("Checkpoint changed")
+              self$evidence_id <- current
             }
             evidence
           }
@@ -222,8 +243,10 @@ MissionStep <- R6::R6Class(
         response <- do.call(worker$run_isolated, c(list(task = task), args))
         if (reviewed) {
           state <- response$task_state
-          keys <- c("review_calls", "report_reserve", "draft_call", "first_review_call")
-          counts <- c(list(model_calls = state$budget$model_calls), state$details[keys])
+          keys <- c("review_calls", "report_reserve", "draft_call", "first_review_call",
+                    "interrupted_call", "recovery_call", "repair_call", "recheck_call")
+          counts <- c(list(model_calls = state$budget$model_calls, prior_calls = prior,
+                           model_limit = cap), state$details[keys])
           self$review_budget <- Filter(function(n) {
             is.numeric(n) && length(n) == 1L && is.finite(n) && n >= 0 && n == floor(n)
           }, counts)
@@ -501,7 +524,10 @@ Mission <- R6::R6Class(
     #'   interrupted steps after reviewing any side effects. Default FALSE.
     #' @param report_only Reopen stopped checkpoint-backed steps with no
     #'   worker tools. Bind a trusted reader and validator locally. Missing
-    #'   evidence blocks the attempt. Mutually exclusive with `retry_failed`.
+    #'   or changed evidence blocks the attempt. For reviewed steps with
+    #'   saved usage, only the unspent model allowance is available. Earlier
+    #'   checkpoints without a usage ledger cannot account for unsaved work.
+    #'   Mutually exclusive with `retry_failed`.
     #'   Unstarted steps retain their own configured permissions.
     #' @details Only read trusted RDS files. Completed results are restored to
     #'   session memory. Provide the runtime model and executors at construction.

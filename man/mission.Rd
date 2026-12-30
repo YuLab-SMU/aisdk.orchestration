@@ -159,7 +159,10 @@ interrupted steps after reviewing any side effects. Default FALSE.}
 
 \item{\code{report_only}}{Reopen stopped checkpoint-backed steps with no
 worker tools. Bind a trusted reader and validator locally. Missing
-evidence blocks the attempt. Mutually exclusive with \code{retry_failed}.
+or changed evidence blocks the attempt. For reviewed steps with
+saved usage, only the unspent model allowance is available. Earlier
+checkpoints without a usage ledger cannot account for unsaved work.
+Mutually exclusive with \code{retry_failed}.
 Unstarted steps retain their own configured permissions.}
 }
 \if{html}{\out{</div>}}
